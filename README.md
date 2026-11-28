@@ -143,6 +143,12 @@ and ignored.
   failed) or `"write partially failed"` (some succeeded).  `200` is only
   answered when every telegram was handed to the bus; an outgoing telegram rate
   limit (`KNX_TX_MAX_PER_SEC`) applies.
+* A write is published by the backend itself once the bus accepted the
+  telegram: every `/r` that waits for that address — including the long-poll of
+  the client that wrote it — is answered with the new value immediately, and
+  the value is reported exactly once.  This does not depend on the bus echoing
+  the telegram back (a KNXnet/IP tunnel interface never does), so a write is
+  visible whether it came from this client, another one, or a physical device.
 
 ### Bus outage reporting
 

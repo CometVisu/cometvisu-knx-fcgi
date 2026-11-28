@@ -17,11 +17,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <thread>
 
 #include "state/shared_group_cache.h"
 
 using namespace cvknx;
+
+using Clock = std::chrono::steady_clock;
 
 class SharedGroupCacheTest : public ::testing::Test {
 public:
@@ -286,14 +289,14 @@ TEST(SharedCacheDefaultState, PositionOfAnUninitialisedCacheIsZero) {
 // ================================================================
 
 TEST_F(SharedGroupCacheTest, WaitForNewDataWakesOnPush) {
-  // Start with some data so generation > 0
+  // Start with some data so the position is non-zero
   cache_.push(0x0A03, {0x01});
 
   std::atomic<bool> woken{false};
 
   std::thread waiter([this, &woken]() {
-    // Wait for new data — should wake when push happens
-    bool got_data = cache_.wait_for_new_data(5000);
+    // Wait for a telegram newer than the one already in the cache
+    bool got_data = cache_.wait_for_new_data(cache_.position(), 5000);
     woken.store(got_data);
   });
 
@@ -307,22 +310,48 @@ TEST_F(SharedGroupCacheTest, WaitForNewDataWakesOnPush) {
   EXPECT_TRUE(woken.load()) << "Waiter was not woken by push";
 }
 
+/// Regression: a telegram pushed between the caller's delta query and its
+/// wait must end the wait immediately.  A wait driven by a generation counter
+/// sampled *inside* the wait misses it and sleeps until the next telegram — on
+/// a quiet bus until the long-poll timeout — even though the value is already
+/// in the cache.  That is the "my write never reaches the blocked /r" bug.
+TEST_F(SharedGroupCacheTest, ATelegramPushedBeforeTheWaitIsNotMissed) {
+  cache_.push(0x0A03, {0x01});
+  const uint32_t seen = cache_.position();
+
+  // Arrives after the caller read its snapshot, before it blocks.
+  cache_.push(0x0B04, {0x02});
+
+  const auto start = Clock::now();
+  EXPECT_TRUE(cache_.wait_for_new_data(seen, 5000))
+      << "a push that happened before the wait must end it immediately";
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count(),
+            1000)
+      << "the wait slept through an already-arrived telegram";
+}
+
+TEST_F(SharedGroupCacheTest, WaitForThePositionAlreadySeenTimesOut) {
+  cache_.push(0x0A03, {0x01});
+  EXPECT_FALSE(cache_.wait_for_new_data(cache_.position(), 30))
+      << "nothing was pushed after that position";
+}
+
 TEST_F(SharedGroupCacheTest, WaitForNewDataTimeout) {
   // No data pushed — wait should time out
-  bool got_data = cache_.wait_for_new_data(50);
+  bool got_data = cache_.wait_for_new_data(cache_.position(), 50);
   EXPECT_FALSE(got_data) << "Should time out when no new data arrives";
 }
 
 TEST_F(SharedGroupCacheTest, WaitForNewDataWithZeroTimeoutNeverBlocks) {
   // A zero-length wait can never observe new data: the contract is
   // "do not block, report no new data".
-  EXPECT_FALSE(cache_.wait_for_new_data(0));
+  EXPECT_FALSE(cache_.wait_for_new_data(cache_.position(), 0));
 
   cache_.push(0x0A03, {0x01});
 
-  // Still false — the data is not *new* to a zero-length wait.
-  EXPECT_FALSE(cache_.wait_for_new_data(0));
-  EXPECT_FALSE(cache_.wait_for_new_data(-1));
+  // Still false — a zero-length wait never reports new data.
+  EXPECT_FALSE(cache_.wait_for_new_data(cache_.position(), 0));
+  EXPECT_FALSE(cache_.wait_for_new_data(cache_.position(), -1));
 }
 
 // ================================================================
@@ -556,7 +585,7 @@ TEST(SharedCacheLifecycle, UninitialisedCacheIsInert) {
   const auto delta = cache.get_delta(0, {0x0A03});
   EXPECT_TRUE(delta.values.empty());
   EXPECT_EQ(delta.position, 0U);
-  EXPECT_FALSE(cache.wait_for_new_data(1));
+  EXPECT_FALSE(cache.wait_for_new_data(1, 0));
   cache.notify_all();
   cache.publish_bus_status(false);
   const auto status = cache.bus_status();
@@ -706,7 +735,7 @@ TEST_F(SharedGroupCacheTest, OwnerDeathIsRecoveredByEveryAccessor) {
   EXPECT_EQ(delta.values.size(), 1U);
 
   kill_owner();
-  (void)cache_.wait_for_new_data(0);
+  (void)cache_.wait_for_new_data(cache_.position(), 0);
 }
 
 /// A push with no payload stores an empty value (the value length declares it);

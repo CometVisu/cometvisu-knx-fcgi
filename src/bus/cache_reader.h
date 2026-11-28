@@ -29,10 +29,14 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace cvknx {
 
@@ -61,6 +65,16 @@ struct CacheReaderOptions {
   /// 0 disables the extra limit (tests); production uses 10/s
   /// (`KNX_TX_MAX_PER_SEC`).
   int max_tx_per_sec = 10;
+  /// How long the bus echo of our own write may take to arrive.
+  ///
+  /// A write the reader put on the bus is published into the cache right away
+  /// (see WritePublisher), because not every transport echoes it back.  The
+  /// transports that *do* echo it (KNXnet/IP routing loops the frame, knxd may
+  /// hand it back on the group socket) would then deliver the same value a
+  /// second time; OwnEchoFilter swallows that echo while this window is open.
+  /// A transport that answers very late is not a correctness problem: the only
+  /// thing a late echo causes is one duplicate delivery of the *same* value.
+  int own_echo_window_ms = 2000;
 };
 
 /// Pump group telegrams from the bus into the shared cache until should_stop()
@@ -105,6 +119,98 @@ struct TxDrain {
   int wait_ms = 0;
 };
 
+/**
+ * @brief Remembers the writes this process put on the bus, so the transport's
+ *        echo of one is not published as a second telegram.
+ *
+ * Not every transport — or every topology — hands our own write back:
+ *
+ * | transport | what happens to our own write |
+ * |---|---|
+ * | `ip-routing` | the multicast loop returns it as `L_Data.ind` |
+ * | `ip-tunnel` | the interface confirms it with `L_Data.con` and never
+ *   routes it back to the tunnel that sent it |
+ * | `knxd` | knxd hands the injected group packet back on the group socket,
+ *   but only when its bus confirms the frame |
+ *
+ * Relying on the echo therefore means "a write is invisible until some other
+ * telegram happens to arrive" on a tunnelling connection — a blocked `/r` that
+ * subscribed to the address never learns the new value.  The cache reader
+ * publishes the write itself when the link accepts it (`WritePublisher`) and
+ * swallows the echo that only some transports deliver, so every client sees
+ * exactly one push per write (AGENTS.md rule 1).
+ */
+class OwnEchoFilter {
+public:
+  /// @param window How long after the send an echo may still arrive.  A zero
+  ///        window disables the filter (every inbound telegram is delivered).
+  explicit OwnEchoFilter(std::chrono::milliseconds window = std::chrono::milliseconds(2000));
+
+  /// Remember a value that was handed to the bus (only writes have a value).
+  void remember(uint16_t addr, const std::vector<uint8_t>& value);
+
+  /// True when @p addr/@p value is the echo of a remembered write.
+  /// The entry is consumed: a second, identical telegram that arrives later is
+  /// delivered again, because it is a telegram of its own.
+  [[nodiscard]] bool consume(uint16_t addr, const std::vector<uint8_t>& value);
+
+  /// Number of writes whose echo may still be pending (tests/diagnostics).
+  [[nodiscard]] std::size_t size() const { return entries_.size(); }
+
+private:
+  /// Upper bound of remembered writes.  A queue can accept far more telegrams
+  /// than a bus echoes back within the window, and the oldest echo is the
+  /// least likely one to arrive, so it is dropped first.
+  static constexpr std::size_t kMaxEntries = 64;
+
+  /// Longest value a KNX group telegram carries — the same limit the cache
+  /// applies.  A longer payload cannot be a group value this process sent.
+  static constexpr std::size_t kMaxValueBytes = 14;
+
+  /// One remembered write.  Trivially copyable, so remembering never
+  /// allocates and comparing never runs a library loop.
+  struct Entry {
+    uint16_t addr = 0;
+    uint8_t len = 0;
+    std::array<uint8_t, kMaxValueBytes> value{};
+    std::chrono::steady_clock::time_point expires{};
+  };
+
+  /// Drop every entry whose echo can no longer be expected.
+  void purge(std::chrono::steady_clock::time_point now);
+
+  std::deque<Entry> entries_;
+  std::chrono::milliseconds window_;
+};
+
+/**
+ * @brief Publishes a telegram the loop just handed to the bus.
+ *
+ * A write is the authoritative new value of its group address, so the cache
+ * reader publishes it instead of waiting for a bus echo that may never come.
+ * A group-value *read* is not a value and publishes nothing.
+ */
+class WritePublisher {
+public:
+  WritePublisher(SharedGroupCache& cache, OwnEchoFilter& echo) : cache_(cache), echo_(echo) {}
+
+  /// Push @p apdu as the new value of @p addr and remember it as our own write.
+  void publish(uint16_t addr, const std::vector<uint8_t>& apdu);
+
+private:
+  SharedGroupCache& cache_;
+  OwnEchoFilter& echo_;
+};
+
+/// Pump every pending group telegram from @p link into @p cache.
+///
+/// A telegram that is the echo of our own write (`echo.consume()`) is skipped:
+/// the value is already in the cache, and pushing it again would deliver the
+/// same telegram twice.
+///
+/// @return number of telegrams that were published.
+[[nodiscard]] int drain_telegrams(BusLink& link, SharedGroupCache& cache, OwnEchoFilter& echo);
+
 /// Send waiting telegrams into the bus, honouring @p interval_ms.
 ///
 /// The pacing is expressed as a *wait* (`TxDrain::wait_ms`), never as a sleep
@@ -115,6 +221,8 @@ struct TxDrain {
 /// @c kMaxReadBurst per call, so a cold-cache refresh trickles out in little
 /// bursts and never delays a write.
 ///
+/// @param publisher Publishes every write the link accepted (null = publish
+///        nothing, as the tests that only exercise the queue do).
 /// @param should_stop Checked between telegrams, so shutdown stays prompt.
 ///        An empty predicate means "never stop".
 /// @param max_batch Upper bound of telegrams per call.
@@ -123,7 +231,7 @@ struct TxDrain {
 ///        (`CacheReaderOptions::max_tx_per_sec`); 0 = send as fast as accepted.
 /// @param next_send_at Earliest time the next telegram may go out (loop state,
 ///        updated here).
-[[nodiscard]] TxDrain drain_tx_queue(BusLink& link, SharedTxQueue& queue,
+[[nodiscard]] TxDrain drain_tx_queue(BusLink& link, SharedTxQueue& queue, WritePublisher* publisher,
                                      const std::function<bool()>& should_stop, int max_batch,
                                      int interval_ms,
                                      std::chrono::steady_clock::time_point& next_send_at);

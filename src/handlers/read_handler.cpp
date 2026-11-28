@@ -304,8 +304,12 @@ ReadResult ReadHandler::handle(std::string_view query_string) {
     }
 
     // Block on the shared condition variable — zero CPU.
-    // Wakes immediately when the cache reader pushes new data.
-    bool new_data = cache_.wait_for_new_data(remaining * 1000);
+    // Wakes immediately when the cache reader pushes new data.  The wait is
+    // bound to the position this handler has already reported: a telegram that
+    // arrives between the get_delta() above and this call has moved the
+    // position, so the wait returns at once instead of sleeping until the next
+    // telegram (which, on a quiet bus, can be hours away).
+    bool new_data = cache_.wait_for_new_data(lastpos, remaining * 1000);
     if (!new_data) {
       break;
     }

@@ -363,9 +363,8 @@ void SharedGroupCache::push(uint16_t addr, const std::vector<uint8_t>& value) {
     if (len > 0) {
       std::memcpy(entry.value, value.data(), len);
     }
-
-    // Signal new data.
-    data_->generation.fetch_add(1);
+    // `position` (bumped above) is the only change indicator; the broadcast
+    // outside the lock is what wakes a blocked long-poll.
   }
 
   // Wake all blocked long-poll readers (outside the lock).
@@ -467,7 +466,7 @@ SharedGroupCache::Delta SharedGroupCache::get_delta(uint32_t since_pos,
   return delta;
 }
 
-bool SharedGroupCache::wait_for_new_data(int timeout_ms) {
+bool SharedGroupCache::wait_for_new_data(uint32_t since_pos, int timeout_ms) {
   if (data_ == nullptr) {
     return false;
   }
@@ -479,7 +478,10 @@ bool SharedGroupCache::wait_for_new_data(int timeout_ms) {
   }
   // GCOV_EXCL_STOP
 
-  const uint32_t gen_before = data_->generation.load();
+  // The wrapped position is the single source of truth for "is there anything
+  // newer than what the caller has seen" — exactly what /r reports as `i`.
+  const auto current_position = [this]() { return data_->position.load() % kPositionModulus; };
+
   if (timeout_ms <= 0) {
     // Nothing can arrive within a zero-length wait.
     return false;
@@ -495,7 +497,7 @@ bool SharedGroupCache::wait_for_new_data(int timeout_ms) {
 
   // Wait loop: handles spurious wakeups.
   bool timed_out = false;
-  while (data_->generation.load() == gen_before && !timed_out) {
+  while (current_position() == since_pos && !timed_out) {
     const int rc = ::pthread_cond_timedwait(&data_->cond, &data_->mutex, &ts);
     if (rc == ETIMEDOUT) {
       timed_out = true;
@@ -507,7 +509,7 @@ bool SharedGroupCache::wait_for_new_data(int timeout_ms) {
     // GCOV_EXCL_STOP
   }
 
-  return data_->generation.load() != gen_before;
+  return current_position() != since_pos;
 }
 
 void SharedGroupCache::notify_all() {

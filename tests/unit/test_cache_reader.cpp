@@ -347,6 +347,186 @@ TEST(CacheReaderTest, TxIsNotReplayedWhileDisconnected) {
   EXPECT_EQ(tx.size(), 1U) << "unsent telegrams must not be dropped";
 }
 
+// ===========================================================================
+// A write is published by the reader itself — the bus echo is not required
+//
+// KNXnet/IP tunnelling answers our own write with L_Data.con, which is dropped
+// as "our own confirmation", and never routes the frame back to the tunnel
+// that sent it.  If the cache only learned about a write through the bus echo,
+// the writing client — and every other client blocked on that address — would
+// keep the old value forever.  The reader therefore publishes the write when
+// the link accepts it and swallows the echo of the transports that do deliver
+// one (routing, knxd), so every write is delivered exactly once.
+// ===========================================================================
+
+TEST(CacheReaderPublish, ASentWriteBecomesACacheEntry) {
+  MockBusLink link;
+  ASSERT_TRUE(link.connect());
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  SharedTxQueue queue;
+  ASSERT_TRUE(queue.create());
+  detail::OwnEchoFilter echo;
+  detail::WritePublisher publisher(cache, echo);
+
+  ASSERT_TRUE(queue.push(0x0A03, {0x00, 0x80, 0x42}));
+  auto next_send_at = Clock::time_point{};
+  const auto drained = detail::drain_tx_queue(link, queue, &publisher, {}, 8, 0, next_send_at);
+  ASSERT_EQ(drained.sent, 1);
+
+  const auto value = cache.get(0x0A03);
+  ASSERT_TRUE(value.has_value()) << "the write never reached the cache";
+  EXPECT_EQ(*value, (std::vector<std::uint8_t>{0x42}));
+  EXPECT_EQ(cache.position(), 1U) << "one write is one position";
+  EXPECT_EQ(echo.size(), 1U) << "the echo of our own write must be expected";
+}
+
+/// The published value is the parsed value, in the same form an inbound
+/// telegram produces: the 6-bit packing of a short value becomes one byte.
+TEST(CacheReaderPublish, AShortValueIsPublishedAsOneByte) {
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  detail::OwnEchoFilter echo;
+  detail::WritePublisher publisher(cache, echo);
+
+  publisher.publish(0x0A03, {0x00, 0x8A});  // A_GroupValue_Write, value 0x0a
+
+  const auto value = cache.get(0x0A03);
+  ASSERT_TRUE(value.has_value());
+  EXPECT_EQ(*value, (std::vector<std::uint8_t>{0x0A}));
+}
+
+TEST(CacheReaderPublish, TheEchoOfOurOwnWriteIsDropped) {
+  MockBusLink link;
+  ASSERT_TRUE(link.connect());
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  detail::OwnEchoFilter echo;
+  detail::WritePublisher publisher(cache, echo);
+
+  publisher.publish(0x0A03, {0x00, 0x80, 0x42});
+  // The transport hands our own frame back (routing loop / knxd group socket).
+  link.enqueue_telegram(0x0A03, {0x00, 0x80, 0x42});
+  EXPECT_EQ(detail::drain_telegrams(link, cache, echo), 0) << "the echo became a second telegram";
+  EXPECT_EQ(cache.position(), 1U) << "the value was published twice";
+}
+
+TEST(CacheReaderPublish, ASecondIdenticalTelegramIsDelivered) {
+  MockBusLink link;
+  ASSERT_TRUE(link.connect());
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  detail::OwnEchoFilter echo;
+  detail::WritePublisher publisher(cache, echo);
+
+  publisher.publish(0x0A03, {0x00, 0x80, 0x42});
+  link.enqueue_telegram(0x0A03, {0x00, 0x80, 0x42});
+  ASSERT_EQ(detail::drain_telegrams(link, cache, echo), 0);
+
+  // A device that repeats the value later sends a telegram of its own: only
+  // one telegram may be swallowed, the next one must be delivered.
+  link.enqueue_telegram(0x0A03, {0x00, 0x80, 0x42});
+  EXPECT_EQ(detail::drain_telegrams(link, cache, echo), 1);
+  EXPECT_EQ(cache.position(), 2U);
+}
+
+TEST(CacheReaderPublish, AnotherValueOrAddressIsAlwaysDelivered) {
+  MockBusLink link;
+  ASSERT_TRUE(link.connect());
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  detail::OwnEchoFilter echo;
+  detail::WritePublisher publisher(cache, echo);
+
+  publisher.publish(0x0A03, {0x00, 0x80, 0x42});
+
+  // The same value for another address is not the echo of our write.
+  link.enqueue_telegram(0x0B04, {0x00, 0x80, 0x42});
+  EXPECT_EQ(detail::drain_telegrams(link, cache, echo), 1);
+  EXPECT_EQ(cache.position(), 2U);
+
+  // Another value for our address is a telegram of its own as well — with the
+  // same and with a different length.
+  link.enqueue_telegram(0x0A03, {0x00, 0x80, 0x43});
+  EXPECT_EQ(detail::drain_telegrams(link, cache, echo), 1);
+  link.enqueue_telegram(0x0A03, {0x00, 0x80, 0x0C, 0x6F});
+  EXPECT_EQ(detail::drain_telegrams(link, cache, echo), 1);
+  EXPECT_EQ(cache.position(), 4U);
+  EXPECT_EQ(echo.size(), 1U) << "the echo of our own write is still expected";
+}
+
+/// A payload longer than a KNX group telegram cannot be one of our writes, so
+/// the filter neither remembers nor recognises it.
+TEST(CacheReaderPublish, AnOverlongValueIsNotRemembered) {
+  detail::OwnEchoFilter echo;
+  const std::vector<std::uint8_t> overlong(20, 0x01);
+  echo.remember(0x0A03, overlong);
+  EXPECT_EQ(echo.size(), 0U);
+  EXPECT_FALSE(echo.consume(0x0A03, overlong));
+}
+
+/// A transport that answers later than the window delivers the value twice —
+/// harmless (the same value) and therefore better than swallowing a real
+/// telegram.  A zero window disables the filter entirely.
+TEST(CacheReaderPublish, AnEchoOutsideTheWindowIsDelivered) {
+  MockBusLink link;
+  ASSERT_TRUE(link.connect());
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  detail::OwnEchoFilter echo{std::chrono::milliseconds(0)};
+  detail::WritePublisher publisher(cache, echo);
+
+  publisher.publish(0x0A03, {0x00, 0x80, 0x42});
+  ASSERT_EQ(cache.position(), 1U);
+
+  link.enqueue_telegram(0x0A03, {0x00, 0x80, 0x42});
+  EXPECT_EQ(detail::drain_telegrams(link, cache, echo), 1);
+  EXPECT_EQ(cache.position(), 2U);
+}
+
+/// Neither a queued group-value *read* nor an unparsable APDU is a value: the
+/// write ring must never turn one into a cache entry (a stale value would be
+/// served to every client).
+TEST(CacheReaderPublish, OnlyWritesArePublished) {
+  MockBusLink link;
+  ASSERT_TRUE(link.connect());
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  detail::OwnEchoFilter echo;
+  detail::WritePublisher publisher(cache, echo);
+
+  publisher.publish(0x0A03, {0x00, 0x00});  // A_GroupValue_Read
+  publisher.publish(0x0B04, {0xFF, 0xFF});  // not a group value at all
+  EXPECT_FALSE(cache.get(0x0A03).has_value());
+  EXPECT_FALSE(cache.get(0x0B04).has_value());
+  EXPECT_EQ(cache.position(), 0U);
+  EXPECT_EQ(echo.size(), 0U);
+}
+
+/// The filter may not grow without bound when the bus never answers: the
+/// oldest echo is dropped first (it is the least likely one to arrive).
+TEST(CacheReaderPublish, TheEchoMemoryIsBounded) {
+  detail::OwnEchoFilter echo;
+  for (int i = 0; i < 200; ++i) {
+    echo.remember(static_cast<std::uint16_t>(0x0A00 + i), {0x01});
+  }
+  EXPECT_LE(echo.size(), 64U);
+  // The most recent write is still known, the oldest one is not.
+  EXPECT_TRUE(echo.consume(0x0AC7, {0x01}));
+  EXPECT_FALSE(echo.consume(0x0A00, {0x01}));
+}
+
+/// A value without payload octets is remembered like any other (and consumed
+/// exactly once).
+TEST(CacheReaderPublish, AnEmptyValueIsRecognisedAsOurEcho) {
+  detail::OwnEchoFilter echo;
+  echo.remember(0x0A03, {});
+  ASSERT_EQ(echo.size(), 1U);
+  EXPECT_TRUE(echo.consume(0x0A03, {}));
+  EXPECT_FALSE(echo.consume(0x0A03, {})) << "an echo is consumed only once";
+  EXPECT_EQ(echo.size(), 0U);
+}
+
 }  // namespace
 
 /// Minimal BusLink with a real file descriptor so that the poll() paths of
@@ -546,21 +726,21 @@ TEST(CacheReaderPacing, PacesSendsAndReportsTheRemainingDelay) {
   ASSERT_TRUE(queue.push(0x0A02, {0x00, 0x80, 0x02}));
 
   auto next_send_at = Clock::time_point{};
-  const auto first = detail::drain_tx_queue(link, queue, {}, 8, 50, next_send_at);
+  const auto first = detail::drain_tx_queue(link, queue, nullptr, {}, 8, 50, next_send_at);
   EXPECT_EQ(first.sent, 1) << "one telegram per interval";
   EXPECT_FALSE(first.failed);
   EXPECT_EQ(queue.size(), 1U) << "the paced telegram must stay queued";
 
   // Immediately afterwards the interval has not elapsed: nothing is sent and
   // the caller is told how long to wait (it must not spin).
-  const auto second = detail::drain_tx_queue(link, queue, {}, 8, 50, next_send_at);
+  const auto second = detail::drain_tx_queue(link, queue, nullptr, {}, 8, 50, next_send_at);
   EXPECT_EQ(second.sent, 0);
   EXPECT_GT(second.wait_ms, 0);
   EXPECT_EQ(link.sent_packets().size(), 1U);
 
   // After the interval the next telegram goes out.
   std::this_thread::sleep_for(std::chrono::milliseconds(55));
-  const auto third = detail::drain_tx_queue(link, queue, {}, 8, 50, next_send_at);
+  const auto third = detail::drain_tx_queue(link, queue, nullptr, {}, 8, 50, next_send_at);
   EXPECT_EQ(third.sent, 1);
   EXPECT_EQ(queue.size(), 0U);
   EXPECT_EQ(link.sent_packets().size(), 2U);
@@ -575,7 +755,7 @@ TEST(CacheReaderPacing, UnpacedTransportSendsTheWholeBatchAtOnce) {
     ASSERT_TRUE(queue.push(static_cast<std::uint16_t>(0x0A10 + i), {0x00, 0x80, 0x01}));
   }
   auto next_send_at = Clock::time_point{};
-  const auto drained = detail::drain_tx_queue(link, queue, {}, 8, 0, next_send_at);
+  const auto drained = detail::drain_tx_queue(link, queue, nullptr, {}, 8, 0, next_send_at);
   EXPECT_EQ(drained.sent, 5);
   EXPECT_EQ(drained.wait_ms, 0);
   EXPECT_EQ(queue.size(), 0U);
@@ -590,7 +770,7 @@ TEST(CacheReaderPacing, BatchSizeBoundsOneDrainCall) {
     ASSERT_TRUE(queue.push(static_cast<std::uint16_t>(0x0A20 + i), {0x00, 0x80, 0x01}));
   }
   auto next_send_at = Clock::time_point{};
-  const auto drained = detail::drain_tx_queue(link, queue, {}, 2, 0, next_send_at);
+  const auto drained = detail::drain_tx_queue(link, queue, nullptr, {}, 2, 0, next_send_at);
   EXPECT_EQ(drained.sent, 2);
   EXPECT_EQ(queue.size(), 3U);
 }
@@ -611,7 +791,7 @@ TEST(CacheReaderReads, WritesAreSentBeforeQueuedReads) {
   ASSERT_TRUE(queue.push_read(0x0B02));
 
   auto next_send_at = Clock::time_point{};
-  const auto drained = detail::drain_tx_queue(link, queue, {}, 8, 0, next_send_at);
+  const auto drained = detail::drain_tx_queue(link, queue, nullptr, {}, 8, 0, next_send_at);
   EXPECT_EQ(drained.sent, 3);
   EXPECT_EQ(drained.reads, 2);
 
@@ -637,11 +817,11 @@ TEST(CacheReaderReads, ReadsAreSentInBoundedBursts) {
     ASSERT_TRUE(queue.push_read(static_cast<std::uint16_t>(0x0B00 + i)));
   }
   auto next_send_at = Clock::time_point{};
-  const auto drained = detail::drain_tx_queue(link, queue, {}, 64, 0, next_send_at);
+  const auto drained = detail::drain_tx_queue(link, queue, nullptr, {}, 64, 0, next_send_at);
   EXPECT_EQ(drained.reads, 10);
   EXPECT_EQ(queue.read_size(), 10U) << "the rest waits for the next burst";
 
-  const auto rest = detail::drain_tx_queue(link, queue, {}, 64, 0, next_send_at);
+  const auto rest = detail::drain_tx_queue(link, queue, nullptr, {}, 64, 0, next_send_at);
   EXPECT_EQ(rest.reads, 10);
   EXPECT_EQ(queue.read_size(), 0U);
 }
@@ -658,11 +838,11 @@ TEST(CacheReaderReads, ReadsArePacedAndStayQueued) {
   ASSERT_TRUE(queue.push_read(0x0B02));
 
   auto next_send_at = Clock::time_point{};
-  const auto first = detail::drain_tx_queue(link, queue, {}, 8, 50, next_send_at);
+  const auto first = detail::drain_tx_queue(link, queue, nullptr, {}, 8, 50, next_send_at);
   EXPECT_EQ(first.reads, 1);
   EXPECT_EQ(queue.read_size(), 1U);
 
-  const auto second = detail::drain_tx_queue(link, queue, {}, 8, 50, next_send_at);
+  const auto second = detail::drain_tx_queue(link, queue, nullptr, {}, 8, 50, next_send_at);
   EXPECT_EQ(second.reads, 0);
   EXPECT_GT(second.wait_ms, 0);
   EXPECT_EQ(queue.read_size(), 1U);
@@ -679,7 +859,7 @@ TEST(CacheReaderReads, FailedReadStaysQueued) {
   ASSERT_TRUE(queue.push_read(0x0B01));
 
   auto next_send_at = Clock::time_point{};
-  const auto drained = detail::drain_tx_queue(link, queue, {}, 8, 0, next_send_at);
+  const auto drained = detail::drain_tx_queue(link, queue, nullptr, {}, 8, 0, next_send_at);
   EXPECT_EQ(drained.reads, 0);
   EXPECT_TRUE(drained.failed);
   EXPECT_EQ(queue.read_size(), 1U);
@@ -694,7 +874,7 @@ TEST(CacheReaderPacing, FailedSendLeavesTheTelegramQueued) {
   ASSERT_TRUE(queue.push(0x0A03, {0x00, 0x80, 0x01}));
 
   auto next_send_at = Clock::time_point{};
-  const auto drained = detail::drain_tx_queue(link, queue, {}, 8, 0, next_send_at);
+  const auto drained = detail::drain_tx_queue(link, queue, nullptr, {}, 8, 0, next_send_at);
   EXPECT_EQ(drained.sent, 0);
   EXPECT_TRUE(drained.failed);
   EXPECT_EQ(queue.size(), 1U) << "a telegram that could not be sent must stay queued";

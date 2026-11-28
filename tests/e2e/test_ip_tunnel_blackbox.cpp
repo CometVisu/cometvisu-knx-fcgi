@@ -354,15 +354,60 @@ TEST_F(IpTunnelBlackBox, SecondBackendSeesTheFirstWrites) {
 
 TEST_F(IpTunnelBlackBox, OwnWriteIsNotEchoedToTheWriter) {
   // A tunnelling interface confirms the frame with L_Data.con and does not
-  // route it back to the tunnel that sent it.  The value therefore appears in
-  // knxd's cache and in the *other* tunnel (see SecondBackendSeesTheFirstWrites),
-  // but never as a second inbound telegram for the writer.
+  // route it back to the tunnel that sent it.  The value is therefore in the
+  // cache (the backend publishes its own write) but it must never arrive as a
+  // *second* telegram — a toggle would switch twice (AGENTS.md rule 1).
   ASSERT_EQ(write(*backend_, group_text(12), "8042").status, 200);
   ASSERT_EQ(wait_for_cache(group_text(12)), "42") << backend_->log();
 
-  const auto response = read(*backend_, "a=" + group_text(12) + "&t=1");
-  EXPECT_EQ(cvknx::blackbox::response_data_object(response), "{}")
-      << "the write came back as an inbound telegram: " << response.body;
+  const auto snapshot = read(*backend_, "a=" + group_text(12) + "&t=-1");
+  EXPECT_EQ(cvknx::blackbox::response_data_object(snapshot), "{\"1/2/12\":\"42\"}")
+      << snapshot.body;
+
+  // Continue from that position: nothing may follow.  The poll running its
+  // full second is the assertion — an echo would end it right away.
+  const auto started = Clock::now();
+  const auto poll =
+      read(*backend_, "a=" + group_text(12) +
+                          "&t=1&i=" + std::to_string(cvknx::blackbox::response_position(snapshot)));
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+  EXPECT_EQ(cvknx::blackbox::response_data_object(poll), "{}")
+      << "the write came back as a second telegram: " << poll.body;
+  EXPECT_GE(elapsed.count(), 800) << "something woke the poll: the write was delivered twice";
+}
+
+/// The everyday CometVisu pattern: the page holds a long-poll for its
+/// addresses while another request writes one of them.  The write must end
+/// that poll with the new value — a tunnelling interface never echoes our own
+/// frame back, so the backend has to publish it — and exactly once.
+TEST_F(IpTunnelBlackBox, WriteWakesABlockedLongPoll) {
+  const std::string socket = backend_->socket_path();
+  auto pending = std::async(std::launch::async, [socket, this] {
+    return cvknx::blackbox::fcgi_request(socket, "/r?a=" + group_text(24) + "&s=0");
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  ASSERT_EQ(pending.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+
+  const auto started = Clock::now();
+  ASSERT_EQ(write(*backend_, group_text(24), "8042").status, 200);
+
+  ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "the write never reached the blocked long-poll\n"
+      << backend_->log();
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+  const auto response = pending.get();
+  EXPECT_EQ(cvknx::blackbox::response_data_object(response), "{\"1/2/24\":\"42\"}")
+      << response.body;
+  EXPECT_LT(elapsed.count(), 2000) << "the long-poll kept waiting: " << elapsed.count() << " ms";
+
+  // The next poll continues where that one ended: no second delivery.
+  const auto next =
+      read(*backend_, "a=" + group_text(24) +
+                          "&t=1&i=" + std::to_string(cvknx::blackbox::response_position(response)));
+  EXPECT_EQ(cvknx::blackbox::response_data_object(next), "{}")
+      << "the write was reported twice: " << next.body;
 }
 
 TEST_F(IpTunnelBlackBox, MultiAddressWriteReachesEveryAddress) {
