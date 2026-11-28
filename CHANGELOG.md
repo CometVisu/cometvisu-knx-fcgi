@@ -49,6 +49,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Delivery correctness
 
+- **A write is delivered to the blocked long-poll that is waiting for it.**
+  The cache only learned about a write from the *bus echo* of the telegram.
+  `ip-routing` produces one (the multicast loop returns our own frame), but a
+  KNXnet/IP **tunnel** does not — the interface confirms the frame with
+  `L_Data.con`, which is dropped as "our own write", and never routes it back to
+  the sending tunnel — and a knxd whose ip-driver has no other participant
+  produces none either.  A page that was holding `/r` for that address (and
+  every other client of the same address) therefore kept the old value until
+  some unrelated telegram happened to arrive, which is the most common pattern
+  of a CometVisu installation: *write a switch, wait for its state*.
+  The cache reader now publishes a write itself as soon as the link accepted
+  it and swallows the echo of the transports that do deliver one
+  (`WritePublisher` / `OwnEchoFilter`), so the value is announced exactly once
+  for every transport.
+- **A telegram pushed between the `/r` snapshot and the block is no longer
+  missed.**  The long-poll waited on a generation counter sampled *inside*
+  `wait_for_new_data()`, so a push in that window was not "new" to the waiter:
+  it slept until the next telegram — on a quiet bus until the 300 s timeout —
+  although the value was already in the cache.  The wait is now bound to the
+  position the handler has already reported.
 - **The initial read of `/r` is one atomic snapshot** of values *and* position.
   Previously the position was read after the values, so a telegram pushed in
   between was reported as "already delivered" by `i` and never sent.
@@ -121,9 +141,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tests/e2e/test_ip_tunnel_blackbox.cpp`): a real `knxd` provides the
   KNXnet/IP router and tunnel server, `knxtool` injects telegrams, a test
   process monitors the multicast backbone and the deployed binary is driven over
-  a direct FastCGI socket.  59 cases cover login, long-poll, writes, duplicate
-  delivery, reconnect, outage reporting and the transport options.  They skip
-  themselves when `knxd`/`knxtool` are not installed.
+  a direct FastCGI socket.  62 cases cover login, long-poll, writes (including
+  "the write wakes the long-poll that waits for that address", on the tunnel
+  transport where the bus never echoes our own frame), duplicate delivery,
+  reconnect, outage reporting and the transport options.  They skip themselves
+  when `knxd`/`knxtool` are not installed.
 
 ### Changed
 

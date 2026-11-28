@@ -25,8 +25,9 @@
  * Synchronization:
  *   - pthread_mutex_t (PTHREAD_PROCESS_SHARED, robust) protects all entries
  *   - pthread_cond_t (PTHREAD_PROCESS_SHARED) wakes blocked long-poll readers
- *   - std::atomic<uint32_t> position   — monotonically increasing, shared
- *   - std::atomic<uint32_t> generation — lets waiters detect new data
+ *   - std::atomic<uint32_t> position   — monotonically increasing, shared;
+ *     the single source of truth for both the `i` field of `/r` and for
+ *     "is there anything new for me" (wait_for_new_data)
  *
  * Storage
  * -------
@@ -105,9 +106,6 @@ struct SharedCacheData {
   alignas(64) pthread_mutex_t mutex;
   alignas(64) pthread_cond_t cond;
   alignas(64) std::atomic<uint32_t> position{0};
-  // Separate cache line: the reader increments it on every telegram while
-  // every long-poll waiter loads it.
-  alignas(64) std::atomic<uint32_t> generation{0};
   // Bus availability, published by the cache reader process.  Workers read it
   // to tell /r and /w clients that the bus connection is gone.  Starts as
   // "available": until the reader reports otherwise we must not reject reads
@@ -162,7 +160,8 @@ public:
   [[nodiscard]] bool is_initialized() const { return data_ != nullptr; }
 
   /// Push a value.  Called by the cache reader process.
-  /// Increments position and generation, broadcasts condition variable.
+  /// Increments the position and broadcasts the condition variable, which is
+  /// what wakes every blocked long-poll.
   /// When the table is full, the least recently pushed address is evicted.
   void push(uint16_t addr, const std::vector<uint8_t>& value);
 
@@ -189,13 +188,23 @@ public:
     return data_ == nullptr ? 0 : data_->position.load() % kPositionModulus;
   }
 
-  /// Block until new data arrives or the timeout expires.
-  /// Uses the process-shared condition variable — zero CPU while waiting.
+  /// Block until a telegram was pushed after @p since_pos, or the timeout
+  /// expires.  Uses the process-shared condition variable — zero CPU while
+  /// waiting.
+  ///
+  /// The wait is driven by the caller's *position*, not by a generation
+  /// counter sampled when the wait starts: a telegram pushed between the
+  /// caller's `get_delta()` and this call has already advanced the position,
+  /// so the wait returns immediately instead of sleeping until the next
+  /// telegram (on a quiet bus: until the timeout).  Pass the `position` of the
+  /// last Delta the caller processed.
+  ///
+  /// @param since_pos Position the caller has already seen.
   /// @param timeout_ms Maximum wait time in milliseconds; 0 or less means
   ///        "do not block" and always reports false (nothing can arrive in
   ///        zero time).
-  /// @return true if new data arrived, false on timeout.
-  [[nodiscard]] bool wait_for_new_data(int timeout_ms);
+  /// @return true if the position moved away from @p since_pos.
+  [[nodiscard]] bool wait_for_new_data(uint32_t since_pos, int timeout_ms);
 
   /// Broadcast to all waiters that new data is available.
   /// Called by the cache reader after push().

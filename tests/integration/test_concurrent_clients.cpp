@@ -999,4 +999,104 @@ TEST_F(ConcurrentClientsTest, LongPollsDoNotDelayWrites) {
   kill_workers(workers);
 }
 
+/// The `i` value of a `/r` response body (0 when it carries none).
+std::uint32_t response_position(const std::string& body) {
+  const auto pos = body.rfind("\"i\":");
+  if (pos == std::string::npos) {
+    return 0;
+  }
+  return static_cast<std::uint32_t>(std::stoul(body.substr(pos + 4)));
+}
+
+/// Test: a write must reach the client that is already blocked on that address.
+///
+/// This is the most common pattern of every CometVisu installation: the page
+/// holds a long-poll for its addresses, a switch (or another browser) writes
+/// one of them, and that `/r` has to answer with the new value — right away,
+/// and exactly once.
+///
+/// The bus in this test never echoes a telegram back (KNXnet/IP tunnelling
+/// behaves exactly like that: the interface confirms our frame with
+/// `L_Data.con` and does not route it to the tunnel that sent it).  A cache
+/// that only learns about a write through the bus echo keeps the old value and
+/// the long-poll waits for a telegram that never comes.
+TEST_F(ConcurrentClientsTest, AWriteWakesABlockedLongPollOfTheSameBackend) {
+  constexpr int kWorkers = 4;
+
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  SharedTxQueue queue;
+  ASSERT_TRUE(queue.create());
+
+  SharedTxBusLink worker_link(queue, cache);
+  SessionStore sessions;
+  // Long enough that "the write woke the poll" cannot be confused with the
+  // poll's own timeout.
+  Router router(worker_link, cache, sessions, /*longpoll_timeout_sec=*/5, "", "bus");
+
+  DelayedRecordingLink bus(/*delay_us=*/0);  // records, never echoes
+  CacheReaderOptions reader_options;
+  reader_options.wait_timeout_ms = 5;
+  reader_options.reconnect_backoff_ms = 20;
+  reader_options.max_reconnect_backoff_ms = 40;
+  reader_options.sleep_slice_ms = 2;
+  reader_options.max_tx_per_sec = 0;
+  std::atomic<bool> stop{false};
+  std::thread reader([&] {
+    run_cache_reader(bus, cache, &queue, reader_options, [&stop] { return stop.load(); });
+  });
+  const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!cache.bus_status().available && std::chrono::steady_clock::now() < ready_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_TRUE(cache.bus_status().available);
+
+  FcgiServer server;
+  ASSERT_TRUE(server.listen(socket_path_));
+  server.set_handler(
+      [&router](const FcgiRequest& req) -> FcgiResponse { return router.route(req); });
+  const auto workers = fork_workers(kWorkers, server);
+  ASSERT_EQ(workers.size(), static_cast<std::size_t>(kWorkers));
+
+  // One worker blocks in the long-poll for 1/2/3 ...
+  std::string poll_body;
+  std::thread poller([&] {
+    if (!fcgi_one_shot(socket_path_, "/r", "a=1/2/3", 11, poll_body)) {
+      poll_body = "<no response>";
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+  // ... while another request writes that very address.
+  const auto started = std::chrono::steady_clock::now();
+  std::string write_body;
+  const bool wrote = fcgi_one_shot(socket_path_, "/w", "a=1/2/3&v=8042", 12, write_body);
+  EXPECT_TRUE(wrote);
+  EXPECT_EQ(write_body.find("\"error\""), std::string::npos) << write_body;
+
+  poller.join();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  EXPECT_LT(elapsed, 2500) << "the long-poll waited for its timeout instead of the write";
+  EXPECT_NE(poll_body.find("\"1/2/3\":\"42\""), std::string::npos)
+      << "the blocked long-poll did not receive the written value: " << poll_body;
+
+  // ... and exactly once: the following poll continues where that one ended.
+  const std::uint32_t position = response_position(poll_body);
+  EXPECT_GT(position, 0U) << poll_body;
+  if (position > 0U) {
+    std::string next_body;
+    const bool polled = fcgi_one_shot(
+        socket_path_, "/r", "a=1/2/3&i=" + std::to_string(position) + "&t=1", 13, next_body);
+    EXPECT_TRUE(polled);
+    EXPECT_NE(next_body.find("\"d\":{}"), std::string::npos)
+        << "the write was reported twice: " << next_body;
+  }
+
+  stop = true;
+  reader.join();
+  kill_workers(workers);
+}
+
 }  // namespace

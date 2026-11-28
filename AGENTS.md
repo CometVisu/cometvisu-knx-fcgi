@@ -305,11 +305,11 @@ actual file content (e.g., `#pragma once` or `#include`).
      a `ROUTING_INDICATION` (service `0x0530`) carrying `L_Data.ind` (`0x29`)
      with `KNX_IP_INDIVIDUAL_ADDR` as the source (default `15.15.250`) — an
      `L_Data.req` or a `0.0.0` source is silently dropped by knxd and by real
-     interfaces.  Our own frame comes back through the multicast loop and is
-     the bus echo of the write: it is pushed exactly once, which is what
-     announces the value to the other clients.  The outgoing interface is
-     selected by its IPv4 address (not its index) so the source address is
-     deterministic.
+     interfaces.  Our own frame comes back through the multicast loop; that
+     echo is the *same value* the reader already published when the link
+     accepted the write (decision 2), so `OwnEchoFilter` drops it instead of
+     reporting it twice.  The outgoing interface is selected by its IPv4
+     address (not its index) so the source address is deterministic.
    - **ip-tunnel** (`TunnelingBusLink`): CONNECT / CONNECTIONSTATE /
      DISCONNECT, one sequence counter, every inbound request ACKed,
      out-of-sequence frames ACKed **and discarded** (a duplicate toggle would
@@ -353,6 +353,23 @@ actual file content (e.g., `#pragma once` or `#include`).
      write is never lost silently), but a write is **rejected** while the bus
      is unavailable — `SharedTxBusLink` returns `false`, `/w` answers `503`
      instead of pretending success.
+   - **A write becomes a cache entry when the link accepts it** — it is never
+     left to the *bus echo*.  `ip-routing` does echo our own frame (multicast
+     loop), but a tunnelling interface answers with `L_Data.con` (dropped: it
+     is our own confirmation) and does not route the frame back to the tunnel
+     that sent it, and a knxd whose ip driver has no other participant produces
+     no echo either.  Without the local publish the cache keeps the old value
+     and every blocked `/r` waits for a telegram that never comes — "write a
+     switch, wait for its state", the most common client pattern, silently
+     stops working.
+     `drain_tx_queue()` therefore hands every accepted write to
+     `WritePublisher` (`cache.push()` plus `OwnEchoFilter::remember()`), and
+     `drain_telegrams()` swallows the echo of a remembered write inside the
+     echo window (`CacheReaderOptions::own_echo_window_ms`, default 2 s).  One
+     write is exactly one push, whatever the transport does; an echo that
+     arrives later than the window costs one duplicate delivery of the *same*
+     value, which is why the window is short and the filter bounded
+     (64 entries).
 
 3. **Shared-memory group cache (`SharedGroupCache`)**: A chained hash table in
    `mmap(MAP_SHARED|MAP_ANONYMOUS)` memory, accessible by all worker processes.
@@ -378,12 +395,15 @@ actual file content (e.g., `#pragma once` or `#include`).
      enables zero-CPU blocking for long-poll readers.
    - `std::atomic<uint32_t> position` — lock-free reads, monotonically
      increasing across all workers.  The single source of truth for the `i`
-     field in `/r` responses.
-   - `std::atomic<uint32_t> generation` — incremented on each push, used by
-     `wait_for_new_data()` for efficient change detection.  It sits on its own
-     cache line (`alignas(64)`), away from `position`, which the reader writes
-     on every telegram.
-   - `wait_for_new_data(0)` is a non-blocking "nothing can arrive in zero
+     field in `/r` responses *and* for "is there anything newer than what this
+     client has seen" — there is no second change counter.
+   - `wait_for_new_data(since_pos, timeout_ms)` waits on that position:
+     a caller that has already reported position `p` returns as soon as the
+     position moves away from `p`.  Sampling a counter *inside* the wait was a
+     lost wakeup: a push between the caller's `get_delta()` and its wait was not
+     "new" to the waiter, so the long-poll slept until the next telegram (on a
+     quiet bus: until the timeout) although the value was already cached.
+   - `wait_for_new_data(pos, 0)` is a non-blocking "nothing can arrive in zero
      time" and always reports `false`; blocking callers pass a positive
      timeout.
    - **The table must survive a process death.**  `CacheLock` reports
@@ -401,6 +421,11 @@ actual file content (e.g., `#pragma once` or `#include`).
    latency) and call `get_delta()` to find matching entries.  Zero CPU while
    waiting.  The `wait_for_new_data()` method handles spurious wakeups and
    robust-mutex recovery (EOWNERDEAD).
+
+   **The wait is bound to the position the handler has already reported**
+   (`wait_for_new_data(lastpos, …)`), not to a counter sampled when the wait
+   starts — otherwise a telegram that arrives between the delta query and the
+   block is invisible to the waiter.
 
    **No request waits longer than 330 s** (`kMaxClientWaitSec`, a little above
    the client's own 300 s long-poll re-create, so backend and client do not
@@ -481,7 +506,9 @@ actual file content (e.g., `#pragma once` or `#include`).
    shared TX queue first, then drain all pending group telegrams, parse APDU
    data, and push value data to the shared cache.  Each push increments the
    shared position counter and broadcasts the condition variable to wake
-   blocked long-poll readers.
+   blocked long-poll readers.  A write the link accepted is pushed there as
+   well (`WritePublisher`), so the cache does not depend on the transport
+   echoing our own telegram back (see decision 2).
    The loop lives in `run_cache_reader()` (`src/bus/cache_reader.{h,cpp}`, unit
    tested via `MockBusLink`) and is resilient by design: the bus may be absent
    at startup or restart at any time (`Link down, terminating`), so every
@@ -662,12 +689,15 @@ Response: empty success or error message.
 Note: The destination group address (dst_ga) is at offset 2-3 of the payload
 (after the 2-byte type), NOT at offset 0-1 (which is the source physical address).
 
-knxd also echoes injected telegrams back as GROUP_PACKET messages:
+knxd may echo injected telegrams back as GROUP_PACKET messages (it does so only
+when its bus confirms the frame):
 ```
 [0x00 0x27] [src_pa_hi] [src_pa_lo] [dst_ga_hi] [dst_ga_lo] [APDU bytes...]
 ```
 Both message types are handled identically by the cache reader — the
-payload structure is the same (src_pa + dst_ga + apdu).
+payload structure is the same (src_pa + dst_ga + apdu).  Whether the echo
+arrives must not matter: the reader publishes every accepted write itself (see
+decision 2), and an echo that does arrive is dropped by `OwnEchoFilter`.
 
 ## APDU Decoding
 
@@ -720,8 +750,9 @@ each own a dedicated suite — extend them, do not weaken them:
 |---|---|
 | `tests/integration/test_tx_queue_multiprocess.cpp` | forked producers lose/duplicate/reorder nothing, a killed producer does not wedge the ring, `EOWNERDEAD` recovery under load, full queue rejects cleanly, a restarted consumer finds the backlog intact |
 | `tests/unit/test_cache_reader_backpressure.cpp` | slow/silent bus, backlog preserved across an outage, prompt shutdown with a large backlog, concurrent handler enqueues |
+| `tests/unit/test_cache_reader.cpp` (publish cases) | a sent write becomes exactly one cache entry for a transport that does not echo it; the echo of the transports that do (routing, knxd) is swallowed once and only once; a queued read never becomes a value |
 | `tests/integration/test_transport_recovery.cpp` | real `TunnelingBusLink` + queue against a rate-limited / silent / restarting router: exactly-once delivery, backlog survives the outage, device-side tunnel loss triggers a reconnect |
-| `test_concurrent_clients` (new cases) | many FCGI clients across forked workers reach the bus exactly once; writes during an outage are rejected **and not queued**; blocked long-polls never delay `/w` |
+| `test_concurrent_clients` (new cases) | many FCGI clients across forked workers reach the bus exactly once; writes during an outage are rejected **and not queued**; blocked long-polls never delay `/w`; a write ends the long-poll that waits for that address, once |
 
 Rules these tests encode (do not regress them):
 - the TX ring is peek-then-drop: a telegram is only removed after the link
@@ -757,12 +788,13 @@ unit tests and fatal against a real peer.
 | `knxtool` calls | `groupswrite` injects on knxd's bus; `groupcacheread` is the independent witness that a write reached it |
 
 The two suites (`test_ip_routing_blackbox`, `test_ip_tunnel_blackbox`, label
-`blackbox`, 59 cases) cover login, cache reads, long-poll wake-up and latency,
+`blackbox`, 62 cases) cover login, cache reads, long-poll wake-up and latency,
 multi-byte and maximum-length values, per-address filtering, repeated identical
-telegrams, monotonic positions, multi-client delivery, "the write is not echoed
-twice", writes arriving on the bus, the wire format (service code, cEMI type,
-source address, TTL), outage reporting and reconnect, NAT/local-address options
-and concurrent long-polls.
+telegrams, monotonic positions, multi-client delivery, "the write wakes the
+blocked long-poll exactly once" (on both transports — the tunnel one has no bus
+echo at all), writes arriving on the bus, the wire format (service code, cEMI
+type, source address, TTL), outage reporting and reconnect, NAT/local-address
+options and concurrent long-polls.
 
 Rules for these tests:
 - they must skip (never fail) when `knxd`/`knxtool` are missing — the CI
