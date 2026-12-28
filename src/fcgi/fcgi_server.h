@@ -37,6 +37,8 @@
 
 namespace cvknx {
 
+class SharedGroupCache;
+
 /// Callback type for request handlers.
 /// Takes a parsed request and returns the response.
 using RequestHandler = std::function<FcgiResponse(const FcgiRequest&)>;
@@ -96,6 +98,13 @@ public:
   ///            the load-shed semaphore (see longpoll_capacity() in main.cpp).
   void set_concurrency_semaphore(sem_t* sem);
 
+  /// @brief Share the group cache for cross-process long-poll bookkeeping.
+  ///
+  /// Lets the accept loop cancel a pending long-poll of the same session (R3)
+  /// before it tries to acquire a long-poll worker slot, and wake the old
+  /// waiter so its worker is released first.
+  void set_shared_cache(SharedGroupCache* cache);
+
   /// @brief Open a TCP or Unix socket for direct FCGI connections.
   ///
   /// The listen fd is what makes the fork-based pool work: every worker
@@ -136,10 +145,10 @@ public:
   /// Applies to (a) receiving a request, i.e. the FastCGI records of BEGIN_
   /// REQUEST/PARAMS/STDIN, and (b) the idle wait for the next request on a
   /// keep-alive connection.  It does *not* limit the handler: a long-poll is
-  /// bounded by kMaxClientWaitSec itself.  The FastCGI protocol has no
-  /// keep-alive timeout, so the client is expected to re-create the request
-  /// (CometVisu does this every 300 s); without a bound one client could pin a
-  /// worker forever.
+  /// bounded by the hard/timeout limits in ReadHandler itself.  The FastCGI
+  /// protocol has no keep-alive timeout, so the client is expected to
+  /// re-create the request (CometVisu does this every 60 s); without a bound
+  /// one client could pin a worker forever.
   ///
   /// @param timeout_ms Deadline in milliseconds; values below 1 are ignored.
   void set_connection_timeout_ms(int timeout_ms);
@@ -156,9 +165,10 @@ private:
   int listen_fd_ = -1;
   FCGX_Request request_{};
   std::atomic<bool> shutdown_requested_{false};
-  sem_t* load_shed_sem_ = nullptr;    // shared semaphore for load shedding (/r only)
-  sem_t* concurrency_sem_ = nullptr;  // shared semaphore for long-poll (/r only)
-  int connection_timeout_ms_;         // see set_connection_timeout_ms()
+  sem_t* load_shed_sem_ = nullptr;            // shared semaphore for load shedding (/r only)
+  sem_t* concurrency_sem_ = nullptr;          // shared semaphore for long-poll (/r only)
+  SharedGroupCache* shared_cache_ = nullptr;  // active-poll registry (optional)
+  int connection_timeout_ms_;                 // see set_connection_timeout_ms()
   /// Connection currently being served (or -1).  shutdown() uses it to
   /// interrupt a worker that is blocked reading a request or waiting for the
   /// next request on an idle keep-alive connection.

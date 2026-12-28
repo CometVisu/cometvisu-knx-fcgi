@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "fcgi/fcgi_server.h"
+#include "state/shared_group_cache.h"
 #include "util/coverage.h"
 
 namespace cvknx {
@@ -313,6 +314,16 @@ public:
   /// Consume the single load-shedding token (parent side).
   [[nodiscard]] bool take_load_shed_token() const {
     return sems_ != nullptr && ::sem_trywait(&sems_[1]) == 0;
+  }
+
+  /// Return the concurrency token (simulates the old worker releasing it).
+  [[nodiscard]] bool give_concurrency_token() const {
+    return sems_ != nullptr && ::sem_post(&sems_[0]) == 0;
+  }
+
+  /// Return the load-shedding token (simulates the old worker releasing it).
+  [[nodiscard]] bool give_load_shed_token() const {
+    return sems_ != nullptr && ::sem_post(&sems_[1]) == 0;
   }
 
   /// Send one request on the current connection without reading the reply.
@@ -799,6 +810,192 @@ TEST(FcgiServerRunTest, LongPollWithPositiveTStillTakesAToken) {
       {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3&t=5"}});
   EXPECT_NE(body.find("Status: 503"), std::string::npos) << body;
   EXPECT_NE(body.find("all workers busy"), std::string::npos) << body;
+}
+
+// ================================================================
+// R3: a newer long-poll of the same session supersedes the old one
+// ================================================================
+
+TEST(FcgiServerRunTest, LongPollWithoutSessionParameterIsNotSuperseded) {
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  FcgiServer server;
+  server.set_shared_cache(&cache);
+  server.set_handler(MakeHandler(Behaviour::Echo));
+
+  ServerProcess proc(server, true, true);
+  ASSERT_TRUE(proc.connected());
+
+  // No s= parameter: the session lookup is skipped and the request is served.
+  const std::string no_session = proc.Exchange(
+      {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3"}});
+  EXPECT_NE(no_session.find("Status: 200"), std::string::npos) << no_session;
+
+  // A session with no active poll has nothing to supersede and is served too.
+  const std::string unknown_session = proc.Exchange(
+      {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3&s=unknown"}});
+  EXPECT_NE(unknown_session.find("Status: 200"), std::string::npos) << unknown_session;
+  EXPECT_TRUE(proc.wait_for_tokens(1));
+}
+
+TEST(FcgiServerRunTest, LongPollWithSessionAndNoSharedCacheIsServed) {
+  FcgiServer server;
+  server.set_handler(MakeHandler(Behaviour::Echo));
+
+  ServerProcess proc(server, true, true);
+  ASSERT_TRUE(proc.connected());
+
+  const std::string body = proc.Exchange(
+      {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3&s=sess"}});
+  EXPECT_NE(body.find("Status: 200"), std::string::npos) << body;
+  EXPECT_TRUE(proc.wait_for_tokens(1));
+}
+
+TEST(FcgiServerRunTest, LongPollWithSessionRetriesForATransientlyHeldConcurrencyToken) {
+  FcgiServer server;
+  server.set_handler(MakeHandler(Behaviour::Echo));
+
+  ServerProcess proc(server, true, true);
+  ASSERT_TRUE(proc.connected());
+  ASSERT_TRUE(proc.take_concurrency_token());
+
+  std::thread releaser([&proc] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    proc.give_concurrency_token();
+  });
+  const std::string body = proc.Exchange(
+      {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3&s=sess"}});
+  releaser.join();
+
+  EXPECT_NE(body.find("Status: 200"), std::string::npos) << body;
+  EXPECT_EQ(body.find("all workers busy"), std::string::npos) << body;
+  EXPECT_TRUE(proc.wait_for_tokens(1));
+}
+
+TEST(FcgiServerRunTest, LongPollWithSessionRetriesForATransientlyHeldLoadSheddingToken) {
+  FcgiServer server;
+  server.set_handler(MakeHandler(Behaviour::Echo));
+
+  ServerProcess proc(server, true, true);
+  ASSERT_TRUE(proc.connected());
+  ASSERT_TRUE(proc.take_load_shed_token());
+
+  std::thread releaser([&proc] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    proc.give_load_shed_token();
+  });
+  const std::string body = proc.Exchange(
+      {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3&s=sess"}});
+  releaser.join();
+
+  EXPECT_NE(body.find("Status: 200"), std::string::npos) << body;
+  EXPECT_EQ(body.find("too many long-poll requests"), std::string::npos) << body;
+  EXPECT_TRUE(proc.wait_for_tokens(1));
+}
+
+TEST(FcgiServerRunTest, SupersedingLongPollWaitsForTheConcurrencyToken) {
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  const auto old_handle = cache.register_active_poll("sess");
+  ASSERT_TRUE(old_handle.valid());
+
+  FcgiServer server;
+  server.set_shared_cache(&cache);
+  server.set_handler(MakeHandler(Behaviour::Echo));
+
+  ServerProcess proc(server, true, true);
+  ASSERT_TRUE(proc.connected());
+  ASSERT_TRUE(proc.take_concurrency_token());  // old worker still holds it
+
+  std::thread releaser([&proc] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    proc.give_concurrency_token();
+  });
+  const std::string body = proc.Exchange(
+      {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3&s=sess"}});
+  releaser.join();
+
+  EXPECT_NE(body.find("Status: 200"), std::string::npos) << body;
+  EXPECT_EQ(body.find("all workers busy"), std::string::npos) << body;
+  EXPECT_TRUE(proc.wait_for_tokens(1));
+  cache.unregister_active_poll(old_handle);
+}
+
+TEST(FcgiServerRunTest, SupersedingLongPollWaitsForTheLoadSheddingToken) {
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  const auto old_handle = cache.register_active_poll("sess");
+  ASSERT_TRUE(old_handle.valid());
+
+  FcgiServer server;
+  server.set_shared_cache(&cache);
+  server.set_handler(MakeHandler(Behaviour::Echo));
+
+  ServerProcess proc(server, true, true);
+  ASSERT_TRUE(proc.connected());
+  ASSERT_TRUE(proc.take_load_shed_token());  // old worker still holds it
+
+  std::thread releaser([&proc] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    proc.give_load_shed_token();
+  });
+  const std::string body = proc.Exchange(
+      {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3&s=sess"}});
+  releaser.join();
+
+  EXPECT_NE(body.find("Status: 200"), std::string::npos) << body;
+  EXPECT_EQ(body.find("too many long-poll requests"), std::string::npos) << body;
+  EXPECT_TRUE(proc.wait_for_tokens(1));
+  cache.unregister_active_poll(old_handle);
+}
+
+TEST(FcgiServerRunTest, SupersedingLongPollReturns503WhenConcurrencyTokenNeverFrees) {
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  const auto old_handle = cache.register_active_poll("sess");
+  ASSERT_TRUE(old_handle.valid());
+
+  FcgiServer server;
+  server.set_shared_cache(&cache);
+  server.set_handler(MakeHandler(Behaviour::Echo));
+
+  ServerProcess proc(server, true, true);
+  ASSERT_TRUE(proc.connected());
+  ASSERT_TRUE(proc.take_concurrency_token());
+
+  const auto start = std::chrono::steady_clock::now();
+  const std::string body = proc.Exchange(
+      {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3&s=sess"}});
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_NE(body.find("Status: 503"), std::string::npos) << body;
+  EXPECT_NE(body.find("all workers busy"), std::string::npos) << body;
+  EXPECT_GE(elapsed_ms, 1000) << "the supersede grace period must be bounded";
+  cache.unregister_active_poll(old_handle);
+}
+
+TEST(FcgiServerRunTest, SupersedingLongPollReturns503WhenLoadSheddingTokenNeverFrees) {
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  const auto old_handle = cache.register_active_poll("sess");
+  ASSERT_TRUE(old_handle.valid());
+
+  FcgiServer server;
+  server.set_shared_cache(&cache);
+  server.set_handler(MakeHandler(Behaviour::Echo));
+
+  ServerProcess proc(server, true, true);
+  ASSERT_TRUE(proc.connected());
+  ASSERT_TRUE(proc.take_load_shed_token());
+
+  const std::string body = proc.Exchange(
+      {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3&s=sess"}});
+
+  EXPECT_NE(body.find("Status: 503"), std::string::npos) << body;
+  EXPECT_NE(body.find("too many long-poll requests"), std::string::npos) << body;
+  cache.unregister_active_poll(old_handle);
 }
 
 TEST(FcgiServerRunTest, WriteAndLoginNeverTakeAToken) {

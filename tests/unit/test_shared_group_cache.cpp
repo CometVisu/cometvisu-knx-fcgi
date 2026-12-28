@@ -873,3 +873,133 @@ TEST_F(SmallCacheTest, ACyclicChainDuringEvictionTerminates) {
   EXPECT_TRUE(cache_.get(0x0A06).has_value());
   EXPECT_FALSE(cache_.get(0x0A03).has_value());
 }
+
+// ================================================================
+// Active long-poll registry (issue #1594 / R3)
+// ================================================================
+
+TEST_F(SharedGroupCacheTest, ActivePollRegisterAndUnregister) {
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+  const auto handle = cache_.register_active_poll("session-a");
+  ASSERT_TRUE(handle.valid());
+  EXPECT_EQ(cache_.active_poll_count(), 1U);
+  EXPECT_FALSE(cache_.is_poll_cancelled(handle));
+
+  cache_.unregister_active_poll(handle);
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+  EXPECT_TRUE(cache_.is_poll_cancelled(handle));
+
+  // Unregistering an already cleared slot is a harmless no-op.
+  cache_.unregister_active_poll(handle);
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+}
+
+TEST_F(SharedGroupCacheTest, NewPollOfSameSessionCancelsTheOldOne) {
+  const auto old_handle = cache_.register_active_poll("session-a");
+  const auto other_handle = cache_.register_active_poll("session-b");
+
+  const auto new_handle = cache_.register_active_poll("session-a");
+  ASSERT_TRUE(new_handle.valid());
+
+  EXPECT_TRUE(cache_.is_poll_cancelled(old_handle));
+  EXPECT_FALSE(cache_.is_poll_cancelled(new_handle));
+  EXPECT_FALSE(cache_.is_poll_cancelled(other_handle))
+      << "a different session must not be affected";
+}
+
+TEST_F(SharedGroupCacheTest, SupersedeCancelsOnlyTheMatchingSession) {
+  const auto a = cache_.register_active_poll("session-a");
+  const auto b = cache_.register_active_poll("session-b");
+
+  EXPECT_EQ(cache_.supersede_active_polls("session-a"), 1);
+  EXPECT_TRUE(cache_.is_poll_cancelled(a));
+  EXPECT_FALSE(cache_.is_poll_cancelled(b));
+  EXPECT_EQ(cache_.supersede_active_polls("unknown"), 0);
+  EXPECT_EQ(cache_.supersede_active_polls("session-a"), 0)
+      << "an already cancelled poll is not counted again";
+}
+
+TEST_F(SharedGroupCacheTest, StaleUnregisterDoesNotClearAReusedSlot) {
+  auto first = cache_.register_active_poll("first");
+  cache_.unregister_active_poll(first);
+  auto second = cache_.register_active_poll("second");
+  ASSERT_TRUE(second.valid());
+
+  // The old handle must not clobber the new occupant of the reused slot.
+  cache_.unregister_active_poll(first);
+  EXPECT_EQ(cache_.active_poll_count(), 1U);
+  EXPECT_FALSE(cache_.is_poll_cancelled(second));
+  EXPECT_TRUE(cache_.is_poll_cancelled(first));
+}
+
+TEST_F(SharedGroupCacheTest, AnonymousAndEmptySessionsAreNotTracked) {
+  EXPECT_FALSE(cache_.register_active_poll("").valid());
+  EXPECT_FALSE(cache_.register_active_poll("0").valid());
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+  EXPECT_EQ(cache_.supersede_active_polls(""), 0);
+  EXPECT_EQ(cache_.supersede_active_polls("0"), 0);
+}
+
+TEST_F(SharedGroupCacheTest, UninitializedCacheRejectsRegistryCalls) {
+  SharedGroupCache empty;
+  const SharedGroupCache::ActivePollHandle handle = empty.register_active_poll("s");
+  EXPECT_FALSE(handle.valid());
+  empty.unregister_active_poll(handle);
+  EXPECT_FALSE(empty.is_poll_cancelled(handle));
+  EXPECT_EQ(empty.supersede_active_polls("s"), 0);
+  EXPECT_EQ(empty.active_poll_count(), 0U);
+}
+
+TEST_F(SharedGroupCacheTest, RegistryRejectsInvalidHandles) {
+  const SharedGroupCache::ActivePollHandle invalid;
+  EXPECT_FALSE(invalid.valid());
+  cache_.unregister_active_poll(invalid);
+  EXPECT_FALSE(cache_.is_poll_cancelled(invalid));
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+}
+
+TEST_F(SharedGroupCacheTest, RegistryReturnsInvalidHandleWhenFull) {
+  std::vector<SharedGroupCache::ActivePollHandle> handles;
+  handles.reserve(kActivePollCapacity);
+  for (std::size_t i = 0; i < kActivePollCapacity; ++i) {
+    auto handle = cache_.register_active_poll("s" + std::to_string(i));
+    ASSERT_TRUE(handle.valid()) << "slot " << i;
+    handles.push_back(handle);
+  }
+  EXPECT_EQ(cache_.active_poll_count(), kActivePollCapacity);
+  EXPECT_FALSE(cache_.register_active_poll("one-too-many").valid());
+  EXPECT_EQ(cache_.active_poll_count(), kActivePollCapacity);
+
+  cache_.unregister_active_poll(handles.back());
+  EXPECT_TRUE(cache_.register_active_poll("replacement").valid());
+}
+
+TEST_F(SharedGroupCacheTest, RegistryReusesACancelledSlotWhenFull) {
+  std::vector<SharedGroupCache::ActivePollHandle> handles;
+  handles.reserve(kActivePollCapacity);
+  for (std::size_t i = 0; i < kActivePollCapacity; ++i) {
+    handles.push_back(cache_.register_active_poll("s" + std::to_string(i)));
+  }
+  // Cancel one entry; its owner has not unregistered it yet, so the table is
+  // still full but a cancelled (orphaned) slot exists for reuse.
+  ASSERT_EQ(cache_.supersede_active_polls("s0"), 1);
+  const auto replacement = cache_.register_active_poll("replacement");
+  ASSERT_TRUE(replacement.valid());
+
+  // The stale owner must not clear the replacement that took over its slot.
+  cache_.unregister_active_poll(handles[0]);
+  EXPECT_FALSE(cache_.is_poll_cancelled(replacement));
+  EXPECT_EQ(cache_.active_poll_count(), kActivePollCapacity);
+}
+
+TEST_F(SharedGroupCacheTest, ReusedSlotInvalidatesTheOldHandle) {
+  auto first = cache_.register_active_poll("first");
+  ASSERT_TRUE(first.valid());
+  cache_.unregister_active_poll(first);
+  auto second = cache_.register_active_poll("second");
+  ASSERT_TRUE(second.valid());
+  EXPECT_EQ(first.slot, second.slot) << "the freed slot is reused first";
+  EXPECT_NE(first.generation, second.generation);
+  EXPECT_TRUE(cache_.is_poll_cancelled(first));
+  EXPECT_FALSE(cache_.is_poll_cancelled(second));
+}

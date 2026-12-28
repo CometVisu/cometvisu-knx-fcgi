@@ -22,7 +22,7 @@
  * Long-poll reads block a whole worker process (and a shared semaphore token)
  * while waiting for bus data.  When the HTTP client aborts the request, the
  * web server closes the FastCGI connection; without this check the worker would
- * keep waiting for the full long-poll timeout (up to 300 s) and a burst of
+ * keep waiting for the full long-poll timeout (up to 90 s) and a burst of
  * aborted requests could exhaust the worker pool — every new read would then
  * answer 503 {"error":"all workers busy"}.
  */

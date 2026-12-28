@@ -112,7 +112,7 @@ add_library(cvknx_fcgi STATIC
 )
 
 target_include_directories(cvknx_fcgi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(cvknx_fcgi PUBLIC ${FCGI_LIBRARY} cvknx_util)
+target_link_libraries(cvknx_fcgi PUBLIC ${FCGI_LIBRARY} cvknx_state cvknx_util)
 
 # ---- Router library ----
 add_library(cvknx_router STATIC

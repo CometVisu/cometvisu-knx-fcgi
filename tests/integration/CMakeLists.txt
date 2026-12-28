@@ -45,6 +45,22 @@ target_link_libraries(test_concurrent_clients PRIVATE
     GTest::gtest GTest::gtest_main ${FCGI_LIBRARY} pthread)
 add_test(NAME test_concurrent_clients COMMAND test_concurrent_clients)
 
+add_executable(test_longpoll_lifecycle
+    test_longpoll_lifecycle.cpp
+)
+target_link_libraries(test_longpoll_lifecycle PRIVATE
+    cvknx_router
+    cvknx_handlers
+    cvknx_fcgi
+    cvknx_state
+    cvknx_bus
+    cvknx_mocks
+    GTest::gtest
+    GTest::gtest_main
+    pthread
+)
+add_test(NAME test_longpoll_lifecycle COMMAND test_longpoll_lifecycle)
+
 if(KNX_BUILD_KNXD_TRANSPORT)
 add_executable(test_knxd_client_concurrency
     test_knxd_client_concurrency.cpp

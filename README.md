@@ -104,11 +104,14 @@ and ignored.
   increasing across all workers.  The client must send the value back verbatim;
   a missing `i` or `i=0` requests a full snapshot, a non-numeric or negative
   `i` is ignored (treated as `0`).
-* `t` absent: long-poll for up to `LONGPOLL_TIMEOUT_SEC` (default 300 s,
-  capped at 330 s).  This is a last-resort timeout: the client normally ends
-  and re-creates the request after its own shorter (60 s) watchdog.  If nothing
-  arrives, the backend answers `200` with the current `i` and a possibly empty
-  `d`; the client simply repeats the request.
+* `t` absent: long-poll for up to `LONGPOLL_TIMEOUT_SEC` (default 90 s,
+  minimum 60 s).  The backend waits slightly longer than the client's own 60 s
+  watchdog, so the client normally ends and re-creates the request first; if
+  nothing arrives, the backend answers `200` with the current `i` and a
+  possibly empty `d` and the client simply repeats the request.
+  Any single request is additionally bounded by `LONGPOLL_HARD_TIMEOUT_SEC`
+  (default 120 s).  A new long-poll of the same session supersedes a pending
+  one and frees its worker immediately.
 * `t=0`: answer immediately with the cached snapshot and send
   `A_GroupValue_Read` for every address without a value.  The answers arrive
   asynchronously and are delivered by the next long-poll (or the next `t=0`);
@@ -116,7 +119,8 @@ and ignored.
   4096 addresses) in a lower-priority ring and sent in small bursts after every
   pending write, so a large cold-cache refresh never delays a switch press.
 * `t>0`: values must be at most `t` seconds old; the request then polls for up
-  to `t` seconds for newer values.  `t` is capped at 330 s.
+  to `t` seconds for newer values.  `t` is capped by the hard release
+  (`LONGPOLL_HARD_TIMEOUT_SEC`, default 120 s).
 * `t<0`: cache only — no bus read, no age filter, immediate answer.
 * A `t` that is not a number answers `400 {"error":"invalid timeout"}`.
 * At most `max(1, FCGI_WORKERS - 2)` requests may long-poll at the same time;
@@ -295,8 +299,9 @@ does that for you.
 | `KNX_IP_RETRIES`      | `3`        | `ip-tunnel`: retransmissions per telegram (1–10) |
 | `FCGI_SOCKET`         | *(required)* | FCGI listen socket: `:port` or `host:port` for TCP, or a filesystem path for a Unix socket. The backend opens it itself; a Unix socket is created with mode `0660`. A TCP socket has no authentication or peer check — `:port` listens on all interfaces, so bind a loopback address (`127.0.0.1:9000`) or keep the port behind a firewall. |
 | `FCGI_WORKERS`        | `20`       | Number of pre-forked worker processes (1–256). Each worker serves one request at a time; an idle worker costs a few MB of RAM. Workers never open a bus connection of their own — they enqueue writes into the shared TX queue. Two workers are kept free for `/w` and `/l`, so at most `max(1, FCGI_WORKERS - 2)` long-polls are served at the same time. |
-| `LONGPOLL_TIMEOUT_SEC`| `300`      | Max seconds to wait in long-poll `/r` (1–330).  A client supplied `t` is capped at the same value.  This is the backend's last-resort timeout; the client normally restarts after its shorter 60 s watchdog. |
-| `FCGI_CONNECTION_TIMEOUT_SEC` | `330` | Max seconds a FastCGI connection may spend without progress before the worker drops it (1–330).  Covers a client that never finishes its request and an idle keep-alive connection: the FastCGI protocol has no keep-alive timeout, so without this bound one connection could occupy a worker forever.  A client that is cut off simply opens a new connection; the long-poll itself is bounded by `LONGPOLL_TIMEOUT_SEC` anyway. |
+| `LONGPOLL_TIMEOUT_SEC`| `90`       | Max seconds to wait in long-poll `/r` (60–330).  Kept just above the client's 60 s watchdog; a client supplied `t` is bounded by the hard release below. |
+| `LONGPOLL_HARD_TIMEOUT_SEC` | `120` | Hard/stale worker release in seconds (1–330).  Bounds any single request, including one whose client vanished behind a proxy that keeps the upstream connection open. |
+| `FCGI_CONNECTION_TIMEOUT_SEC` | `120` | Max seconds a FastCGI connection may spend without progress before the worker drops it (1–330).  Covers a client that never finishes its request and an idle keep-alive connection: the FastCGI protocol has no keep-alive timeout, so without this bound one connection could occupy a worker forever.  A client that is cut off simply opens a new connection; the long-poll itself is bounded by `LONGPOLL_TIMEOUT_SEC` anyway. |
 | `KNX_TX_MAX_PER_SEC`  | `10`       | Hard upper bound on outgoing telegrams per second over **all** clients and workers (1–1000). The cache reader is the only process that sends, so this limit cannot be bypassed by a client — or by a buggy one — and it protects the bus from flooding. |
 | `BASE_URL`            | *(unset)*  | When set, the login (`/l`) response includes a config object `"c"` with `"baseURL"` set to this value. Used by the web server to advertise the URL prefix under which the backend is reachable (e.g. `/proxy/visu`). |
 | `SESSION_TTL_SEC`     | `1800`     | Lifetime of a session in seconds (1–604800). Sessions are independent of the request wait limit. |
@@ -310,14 +315,15 @@ At startup, the server logs the effective bus configuration and the most
 important limits to stdout (`--help` lists every environment variable):
 
 ```
-[INFO] cometvisu-knx-fcgi 2.0.1 starting
+[INFO] cometvisu-knx-fcgi 2.0.2 starting
 [INFO] Configuration:
 [INFO]   KNX_TRANSPORT         knxd
 [INFO]   BUS                   transport=knxd socket=/run/knx
 [INFO]   FCGI_SOCKET           /run/cometvisu-fcgi.sock
 [INFO]   FCGI_WORKERS          20
-[INFO]   LONGPOLL_TIMEOUT_SEC  300
-[INFO]   FCGI_CONNECTION_TIMEOUT_SEC 330
+[INFO]   LONGPOLL_TIMEOUT_SEC  90
+[INFO]   LONGPOLL_HARD_TIMEOUT_SEC 120
+[INFO]   FCGI_CONNECTION_TIMEOUT_SEC 120
 [INFO]   KNX_TX_MAX_PER_SEC    10
 [INFO]   ADDRESS_PREFIX        (not set)
 [INFO]   BASE_URL              (not set)

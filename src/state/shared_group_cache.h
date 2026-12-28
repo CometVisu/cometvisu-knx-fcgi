@@ -57,6 +57,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -79,11 +80,25 @@ inline constexpr std::size_t kMaxCacheCapacity = 1'000'000;
 /// traffic (~50 telegrams/sec).  At 50 tps this gives ~55 hours before the half-range
 /// ambiguity kicks in; at 100 tps ~28 hours.  The half-range rule means a client
 /// that polls at least once every M/2 entries will always get correct deltas.
-/// With the 300-second long-poll timeout this is easily satisfied.
+/// With the 90-second long-poll timeout this is easily satisfied.
 inline constexpr uint32_t kPositionModulus = 100'000;
 
 /// Maximum KNX APDU payload bytes storable per entry.
 inline constexpr std::size_t kMaxSharedValueBytes = 14;
+
+/// Maximum number of concurrently pending long-polls tracked per shared region.
+inline constexpr std::size_t kActivePollCapacity = 512;
+
+/// Maximum stored session id length (longest real session is 16 hex chars).
+inline constexpr std::size_t kActivePollSessionMax = 40;
+
+/// One tracked pending long-poll — protected by SharedCacheData::poll_mutex.
+struct ActivePollEntry {
+  uint32_t state = 0;       // 0 = free, 1 = active, 2 = cancelled (awaiting cleanup)
+  uint32_t generation = 0;  // bumped on every new registration/reuse
+  uint32_t owner_pid = 0;   // worker process that owns the poll
+  char session[kActivePollSessionMax] = {};  // NOLINT(modernize-avoid-c-arrays)
+};
 
 /// One cache entry — must be trivially copyable (POD) for shared memory.
 struct SharedCacheEntry {
@@ -105,19 +120,21 @@ static_assert(std::is_trivially_copyable_v<SharedCacheEntry>,
 struct SharedCacheData {
   alignas(64) pthread_mutex_t mutex;
   alignas(64) pthread_cond_t cond;
+  alignas(64) pthread_mutex_t poll_mutex;
   alignas(64) std::atomic<uint32_t> position{0};
   // Bus availability, published by the cache reader process.  Workers read it
   // to tell /r and /w clients that the bus connection is gone.  Starts as
   // "available": until the reader reports otherwise we must not reject reads
   // (the reader publishes its real state right after it starts).
-  alignas(64) std::atomic<uint32_t> bus_available{1};  // 1 = reader connected
-  std::atomic<uint32_t> bus_last_ok{0};                // last success (0 = never)
-  std::atomic<uint32_t> bus_down_since{0};             // outage start (0 = up)
-  uint32_t capacity = 0;                               // slots in this region
-  uint32_t num_entries = 0;                            // slots in use
-  int32_t lru_head = -1;                               // most recently pushed
-  int32_t lru_tail = -1;                               // least recently pushed
-  uint64_t evictions = 0;                              // lifetime counter
+  alignas(64) std::atomic<uint32_t> bus_available{1};   // 1 = reader connected
+  std::atomic<uint32_t> bus_last_ok{0};                 // last success (0 = never)
+  std::atomic<uint32_t> bus_down_since{0};              // outage start (0 = up)
+  uint32_t capacity = 0;                                // slots in this region
+  uint32_t num_entries = 0;                             // slots in use
+  int32_t lru_head = -1;                                // most recently pushed
+  int32_t lru_tail = -1;                                // least recently pushed
+  uint64_t evictions = 0;                               // lifetime counter
+  ActivePollEntry active_polls[kActivePollCapacity]{};  // NOLINT(modernize-avoid-c-arrays)
 };
 
 /// Size of the shared region for @p capacity distinct addresses.
@@ -239,6 +256,39 @@ public:
 
   /// Read the published bus state (lock-free, acquire/release ordered).
   [[nodiscard]] BusStatus bus_status() const;
+
+  // ---- Active long-poll registry (cross-process, per session) ----
+  //
+  // Workers are separate processes, so "is this session already long-polling?"
+  // must live in shared memory.  A new long-poll for a session supersedes any
+  // pending one: the older entry is marked cancelled, its handler notices
+  // within one wait slice and releases its worker.  The anonymous session
+  // "0" is shared by all anonymous clients and is deliberately not tracked.
+
+  /// Opaque handle identifying one registered long-poll.
+  struct ActivePollHandle {
+    uint32_t slot = ~0U;
+    uint32_t generation = 0;
+    [[nodiscard]] bool valid() const { return slot < kActivePollCapacity; }
+  };
+
+  /// Register a pending long-poll for @p session, superseding (cancelling)
+  /// any older active poll with the same session.  Wakes blocked waiters
+  /// when an older poll was cancelled.
+  [[nodiscard]] ActivePollHandle register_active_poll(std::string_view session);
+
+  /// Remove a previously registered long-poll (no-op for an invalid handle).
+  void unregister_active_poll(ActivePollHandle handle);
+
+  /// True if the handle was superseded, unregistered, or its slot reused.
+  [[nodiscard]] bool is_poll_cancelled(ActivePollHandle handle) const;
+
+  /// Cancel all active long-polls of @p session.  Returns how many were
+  /// cancelled.  Wakes blocked waiters so their workers are freed promptly.
+  int supersede_active_polls(std::string_view session);
+
+  /// Number of currently active (pending) long-polls across all processes.
+  [[nodiscard]] std::size_t active_poll_count() const;
 
   /// Size of the shared memory region in bytes.
   [[nodiscard]] static std::size_t region_size(std::size_t capacity = kDefaultCacheCapacity) {

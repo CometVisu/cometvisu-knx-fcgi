@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.2] — 2026-12-28
+
+### Fixed
+
+- **Aborted long-polls release their worker immediately.**  The FastCGI client
+  connection is checked during the wait, so a disconnect is noticed within one
+  short slice instead of holding a worker until the long-poll timeout (R1).
+- **A new long-poll from the same session supersedes the old one.**  Pending
+  long-polls are tracked in a cross-process shared-memory registry; a newer
+  request cancels the older entry and frees its worker before serving the new
+  one (R3).
+- **Timeouts follow the client contract again:** the backend long-poll wait
+  defaults to 90 s (`LONGPOLL_TIMEOUT_SEC`, minimum 60 s — just above the
+  client's 60 s watchdog) and a hard/stale worker release of 120 s
+  (`LONGPOLL_HARD_TIMEOUT_SEC`) bounds any single request, even when a proxy
+  hides a client abort (R5).  `FCGI_CONNECTION_TIMEOUT_SEC` defaults to 120 s
+  as well.  Immediate reads (`t=0`/`t<0`) still bypass the long-poll tokens
+  and are answered in milliseconds while every long-poll slot is busy (R4).
+- Long-poll concurrency tokens are released as soon as the handler returns,
+  before the response is flushed (R6).
+
 ## [2.0.1] — 2026-12-28
 
 ### Fixed

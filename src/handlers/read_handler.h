@@ -48,25 +48,31 @@ namespace cvknx {
 
 /// Default duration of a long-poll (`t` absent), in seconds.
 ///
-/// The client re-creates a long-poll after 60 s (its watchdog); the backend's
-/// own timeout is only a last resort for unforeseen occasions and is therefore
-/// much longer than the client interval.  A shorter backend timeout would make
-/// the backend end healthy idle polls on a quiet bus.
-inline constexpr int kDefaultLongPollTimeoutSec = 300;
+/// The client re-creates a long-poll after 60 s (its watchdog); the backend
+/// waits longer (90 s) so the client normally wins the reconnect race and the
+/// backend timeout is only a last resort.
+inline constexpr int kDefaultLongPollTimeoutSec = 90;
 
-/// Hard upper bound for a single request's wait, in seconds.
+/// Minimum accepted operational long-poll timeout (seconds).
 ///
-/// The client re-creates a long-poll after 60 s; waiting a little longer
-/// (330 s) means the backend's answer wins the race instead of client and
-/// backend fighting over every reconnect.  A *session* is not affected by this
-/// limit — it lives for minutes (`SESSION_TTL_SEC`).
-inline constexpr int kMaxClientWaitSec = 330;
+/// Must stay above the client's 60 s watchdog: the watchdog only fires when no
+/// response arrives for 60 s.
+inline constexpr int kMinLongPollTimeoutSec = 60;
 
-/// Clamp a client supplied wait to kMaxClientWaitSec.
+/// Default hard/stale worker release (seconds).
+///
+/// Bounds any single request, even one whose client vanished behind a proxy
+/// that keeps the upstream connection open.  Twice the client's 60 s watchdog.
+inline constexpr int kDefaultHardTimeoutSec = 120;
+
+/// Absolute upper bound for a configured wait (seconds).
+inline constexpr int kMaxWaitTimeoutSec = 330;
+
+/// Clamp a client supplied wait to @p max_wait_sec (the hard release).
 ///
 /// A value <= 0 is returned unchanged: it means "do not wait at all" (the
 /// CometVisu protocol uses `t=0` for "read now" and `t<0` for "cache only").
-[[nodiscard]] int clamp_client_wait(int requested_sec);
+[[nodiscard]] int clamp_client_wait(int requested_sec, int max_wait_sec = kDefaultHardTimeoutSec);
 
 class BusLink;
 class SessionStore;
@@ -80,6 +86,9 @@ struct ReadResult {
   int http_status = 200;
   /// @brief JSON response body (e.g. {"d":{"1/2/3":"42"},"i":141}).
   std::string body;
+  /// True if the wait ended because the client disconnected or a newer
+  /// long-poll of the same session superseded this one.
+  bool cancelled = false;
 };
 
 /**
@@ -100,12 +109,14 @@ public:
   /// @param cache Shared cache for group telegrams.
   /// @param knxd  Bus link used to send GroupValueRead on t=0.
   /// @param sessions Session store for `s=` validation.
-  /// @param longpoll_timeout_sec Maximum long-poll duration; clamped to
-  ///        kMaxClientWaitSec so no request can wait longer.
+  /// @param longpoll_timeout_sec Maximum long-poll duration for a request
+  ///        without `t`; defaults to 90 s.
   /// @param outage_key JSON key of the outage block (`"knxd"` or `"bus"`).
+  /// @param hard_timeout_sec Hard/stale worker release; bounds any wait even
+  ///        when the client disappears behind a proxy.  Defaults to 120 s.
   ReadHandler(SharedGroupCache& cache, BusLink& knxd, SessionStore& sessions,
               int longpoll_timeout_sec = kDefaultLongPollTimeoutSec,
-              std::string outage_key = "knxd");
+              std::string outage_key = "knxd", int hard_timeout_sec = kDefaultHardTimeoutSec);
 
   ~ReadHandler() = default;
 
@@ -133,6 +144,7 @@ private:
   SessionStore& sessions_;   // NOLINT
   int longpoll_timeout_sec_;
   std::string outage_key_;
+  int hard_timeout_sec_;
 
   /// Parse a whole-number request parameter (`t` or `i`).
   ///

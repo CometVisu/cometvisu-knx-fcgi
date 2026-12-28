@@ -252,7 +252,7 @@ actual file content (e.g., `#pragma once` or `#include`).
    `request_.ipcFd`/`keepConnection = 1`, and serves one request after another
    on it (`FCGX_Accept_r` on the same fd).  A connection that makes no progress
    — a client that never completes its request, or an idle keep-alive
-   connection — is dropped after `FCGI_CONNECTION_TIMEOUT_SEC` (default 330 s,
+   connection — is dropped after `FCGI_CONNECTION_TIMEOUT_SEC` (default 120 s,
    `SO_RCVTIMEO`/`SO_SNDTIMEO` plus a bounded wait for the next request).  The
    FastCGI protocol has no keep-alive timeout, so without this bound a single
    connection occupied a worker until the client closed it (verified: with one
@@ -427,14 +427,21 @@ actual file content (e.g., `#pragma once` or `#include`).
    starts — otherwise a telegram that arrives between the delta query and the
    block is invisible to the waiter.
 
-   **No request waits longer than 330 s** (`kMaxClientWaitSec`, a little above
-   the client's own 60 s watchdog, so the client normally ends and re-creates
-   the request and the backend's timeout is only a last resort).  The default is
-   `kDefaultLongPollTimeoutSec` = 300 s; `LONGPOLL_TIMEOUT_SEC` is capped at the
-   same hard limit and a client supplied `t` is clamped by
-   `clamp_client_wait()` — an unbounded `t` would let one request pin a worker
-   for years.  Sessions are *not* affected: they live for `SESSION_TTL_SEC`
-   (default 30 min).
+   **No request waits longer than the hard release** (`LONGPOLL_HARD_TIMEOUT_SEC`,
+   default 120 s — twice the client's own 60 s watchdog).  The default long-poll
+   wait is `kDefaultLongPollTimeoutSec` = 90 s (minimum 60 s); a client supplied
+   `t` is clamped by `clamp_client_wait()` — an unbounded `t` would let one
+   request pin a worker for years.  Sessions are *not* affected: they live for
+   `SESSION_TTL_SEC` (default 30 min).
+
+   **A newer long-poll of the same session supersedes the old one.**  Pending
+   polls live in a shared-memory registry (`register_active_poll`,
+   `supersede_active_polls`, `is_poll_cancelled` on `SharedGroupCache`);
+   `FcgiServer` cancels the older entry before it waits for a long-poll token
+   and the old handler notices within one wait slice and releases its worker.
+   The shared anonymous session `"0"` is not tracked (several anonymous panels
+   are different clients).  A client disconnect is detected independently via
+   the FastCGI connection fd (`is_fcgi_client_gone`).
 
    **Only blocking long-polls take the capacity tokens.**  A `/r` with `t=0`
    or `t<0` returns immediately, so it is served like `/w`/`/l` by the reserved

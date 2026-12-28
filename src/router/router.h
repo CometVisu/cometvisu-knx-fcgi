@@ -47,7 +47,7 @@ class Router {
 public:
   Router(BusLink& knxd, SharedGroupCache& cache, SessionStore& sessions,
          int longpoll_timeout_sec = kDefaultLongPollTimeoutSec, std::string base_url = "",
-         std::string outage_key = "knxd");
+         std::string outage_key = "knxd", int hard_timeout_sec = kDefaultHardTimeoutSec);
 
   /// @brief Dispatch a request and return the response.
   /// @param request The parsed FCGI request.

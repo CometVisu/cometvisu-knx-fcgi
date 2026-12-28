@@ -1319,24 +1319,29 @@ TEST_F(ReadHandlerTest, UnparsableIndexIsIgnored) {
 // Client wait limit
 // ================================================================
 
+TEST(ClientWaitLimit, DefaultsMatchTheSpec) {
+  // Client watchdog: 60 s.  Backend long-poll: 90 s (just above it).
+  // Hard/stale worker release: 120 s (twice the watchdog).
+  EXPECT_EQ(kMinLongPollTimeoutSec, 60);
+  EXPECT_EQ(kDefaultLongPollTimeoutSec, 90);
+  EXPECT_EQ(kDefaultHardTimeoutSec, 120);
+  EXPECT_GT(kDefaultLongPollTimeoutSec, kMinLongPollTimeoutSec);
+  EXPECT_LE(kDefaultLongPollTimeoutSec, kDefaultHardTimeoutSec);
+  EXPECT_LE(kDefaultHardTimeoutSec, kMaxWaitTimeoutSec);
+}
+
 TEST(ClientWaitLimit, ClampsToTheHardLimit) {
   // A short wait is honoured ...
   EXPECT_EQ(clamp_client_wait(10), 10);
-  EXPECT_EQ(clamp_client_wait(kMaxClientWaitSec), kMaxClientWaitSec);
-  // ... a longer one is cut at the hard limit (the client re-creates the
-  // request after 300 s, so 330 s never races with it) ...
-  EXPECT_EQ(clamp_client_wait(kMaxClientWaitSec + 1), kMaxClientWaitSec);
-  EXPECT_EQ(clamp_client_wait(999999), kMaxClientWaitSec);
+  EXPECT_EQ(clamp_client_wait(kDefaultHardTimeoutSec), kDefaultHardTimeoutSec);
+  // ... a longer one is cut at the hard limit ...
+  EXPECT_EQ(clamp_client_wait(kDefaultHardTimeoutSec + 1), kDefaultHardTimeoutSec);
+  EXPECT_EQ(clamp_client_wait(999999), kDefaultHardTimeoutSec);
+  // ... a configured hard limit is respected ...
+  EXPECT_EQ(clamp_client_wait(999999, 5), 5);
   // ... and "no wait" stays "no wait" (t=0 = read now, t<0 = cache only).
   EXPECT_EQ(clamp_client_wait(0), 0);
   EXPECT_EQ(clamp_client_wait(-42), -42);
-}
-
-TEST(ClientWaitLimit, TheHardLimitIsJustAboveTheClientTimeout) {
-  EXPECT_GE(kMaxClientWaitSec, 300);
-  EXPECT_LE(kMaxClientWaitSec, 360);
-  EXPECT_GE(kDefaultLongPollTimeoutSec, 300);
-  EXPECT_LE(kDefaultLongPollTimeoutSec, kMaxClientWaitSec);
 }
 
 TEST_F(ReadHandlerTest, TZeroIsImmediateOnAColdCache) {
@@ -1403,7 +1408,7 @@ TEST_F(ReadHandlerTest, ATelegramPushedDuringTheInitialReadIsNeverLost) {
 //
 // A long-poll whose HTTP client disconnected must release the worker (and its
 // semaphore token) promptly instead of blocking until the long-poll timeout
-// (up to 300 s).  Otherwise a burst of aborted requests exhausts the worker
+// (up to 90 s).  Otherwise a burst of aborted requests exhausts the worker
 // pool and every new read answers 503 {"error":"all workers busy"}.
 // ================================================================
 
@@ -1439,6 +1444,83 @@ TEST_F(ReadHandlerTest, AbortDuringLongPollIsDetectedPromptly) {
 
   EXPECT_LT(elapsed_ms, 2000) << "abort must be detected promptly (" << elapsed_ms << " ms)";
   EXPECT_EQ(r.http_status, 200);
+  EXPECT_TRUE(r.cancelled);
+}
+
+// U4: a request whose client never reconnects is released at the hard timeout
+// even when its t= parameter (or the configured long-poll wait) is longer.
+TEST_F(ReadHandlerTest, HardTimeoutReleasesTheWorker) {
+  ReadHandler handler(cache_, knxd_, sessions_, /*longpoll_timeout_sec=*/30, "knxd",
+                      /*hard_timeout_sec=*/1);
+
+  const auto start = std::chrono::steady_clock::now();
+  auto r = handler.handle("s=0&a=1/2/3&t=30");
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_EQ(r.http_status, 200);
+  EXPECT_FALSE(r.cancelled);
+  EXPECT_LT(elapsed_ms, 2500) << "the hard timeout must free the worker";
+  EXPECT_GE(elapsed_ms, 700);
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+}
+
+TEST_F(ReadHandlerTest, HardTimeoutCapsTheConfiguredLongPollWait) {
+  ReadHandler handler(cache_, knxd_, sessions_, /*longpoll_timeout_sec=*/30, "knxd",
+                      /*hard_timeout_sec=*/1);
+
+  const auto start = std::chrono::steady_clock::now();
+  auto r = handler.handle("s=0&a=1/2/3");  // no t: configured wait would be 30 s
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_EQ(r.http_status, 200);
+  EXPECT_LT(elapsed_ms, 2500) << "the hard release must cap a configured long poll";
+  EXPECT_GE(elapsed_ms, 700);
+}
+
+// U6: two concurrent long-polls of the same session — only one worker is
+// held; the newer request supersedes the older one.
+TEST_F(ReadHandlerTest, NewerLongPollSupersedesTheOlderOne) {
+  const std::string sid = sessions_.create_session(false);
+  ReadResult older_result;
+  std::chrono::steady_clock::time_point older_done{};
+  std::jthread older([&] {
+    ReadHandler older_handler(cache_, knxd_, sessions_, /*longpoll=*/10, "knxd", /*hard=*/10);
+    older_result = older_handler.handle("s=" + sid + "&a=1/2/3&t=10");
+    older_done = std::chrono::steady_clock::now();
+  });
+
+  const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (cache_.active_poll_count() == 0 && std::chrono::steady_clock::now() < wait_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_EQ(cache_.active_poll_count(), 1U);
+
+  ReadHandler newer_handler(cache_, knxd_, sessions_, /*longpoll=*/1, "knxd", /*hard=*/1);
+  const auto newer_start = std::chrono::steady_clock::now();
+  auto newer_result = newer_handler.handle("s=" + sid + "&a=1/2/3&t=1");
+
+  older.join();
+  const auto older_return_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(older_done - newer_start).count();
+
+  EXPECT_EQ(newer_result.http_status, 200);
+  EXPECT_EQ(older_result.http_status, 200);
+  EXPECT_TRUE(older_result.cancelled) << "the older poll must be cancelled by the newer one";
+  EXPECT_LT(older_return_ms, 1000) << "the older worker must be freed promptly";
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+}
+
+TEST_F(ReadHandlerTest, RealSessionLongPollTimesOutAndUnregisters) {
+  const std::string sid = sessions_.create_session(false);
+  ReadHandler handler(cache_, knxd_, sessions_, /*longpoll=*/1);
+  const auto r = handler.handle("s=" + sid + "&a=1/2/3");
+  EXPECT_EQ(r.http_status, 200);
+  EXPECT_FALSE(r.cancelled);
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
 }
 
 TEST_F(ReadHandlerTest, ClientStillConnectedWaitsForNewData) {

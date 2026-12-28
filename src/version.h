@@ -29,7 +29,7 @@
 
 namespace cvknx {
 
-/// Returns the application version string (e.g., "2.0.1").
+/// Returns the application version string (e.g., "2.0.2").
 std::string_view version();
 
 /// Returns the application name ("cometvisu-knx-fcgi").

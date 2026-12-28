@@ -23,9 +23,10 @@
 namespace cvknx {
 
 Router::Router(BusLink& knxd, SharedGroupCache& cache, SessionStore& sessions,
-               int longpoll_timeout_sec, std::string base_url, std::string outage_key)
+               int longpoll_timeout_sec, std::string base_url, std::string outage_key,
+               int hard_timeout_sec)
     : login_handler_(sessions, std::move(base_url)),
-      read_handler_(cache, knxd, sessions, longpoll_timeout_sec, outage_key),
+      read_handler_(cache, knxd, sessions, longpoll_timeout_sec, outage_key, hard_timeout_sec),
       write_handler_(knxd, sessions, &cache, std::move(outage_key)) {}
 
 FcgiResponse Router::route(const FcgiRequest& request) {

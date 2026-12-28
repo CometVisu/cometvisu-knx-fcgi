@@ -53,21 +53,22 @@ namespace cvknx {
 ///
 /// `t` is both the age filter and the long-poll duration, so an unclamped
 /// value would let one request occupy a worker for years.
-int clamp_client_wait(int requested_sec) {
-  return requested_sec > kMaxClientWaitSec ? kMaxClientWaitSec : requested_sec;
+int clamp_client_wait(int requested_sec, int max_wait_sec) {
+  return requested_sec > max_wait_sec ? max_wait_sec : requested_sec;
 }
 
-/// Interval between client-abort checks while a long-poll waits on the
-/// shared condition variable.
+/// Interval between client-abort and supersede checks while a long-poll waits
+/// on the shared condition variable.
 inline constexpr int kAbortCheckSliceMs = 200;
 
 ReadHandler::ReadHandler(SharedGroupCache& cache, BusLink& knxd, SessionStore& sessions,
-                         int longpoll_timeout_sec, std::string outage_key)
+                         int longpoll_timeout_sec, std::string outage_key, int hard_timeout_sec)
     : cache_(cache),
       knxd_(knxd),
       sessions_(sessions),
-      longpoll_timeout_sec_(std::clamp(longpoll_timeout_sec, 1, kMaxClientWaitSec)),
-      outage_key_(std::move(outage_key)) {}
+      longpoll_timeout_sec_(std::clamp(longpoll_timeout_sec, 1, kMaxWaitTimeoutSec)),
+      outage_key_(std::move(outage_key)),
+      hard_timeout_sec_(std::clamp(hard_timeout_sec, 1, kMaxWaitTimeoutSec)) {}
 
 std::optional<int> ReadHandler::parse_int_parameter(std::string_view text) {
   if (text.empty()) {
@@ -142,7 +143,7 @@ ReadResult ReadHandler::handle(std::string_view query_string,
     t_original = *parsed;
     // No request may wait longer than the hard limit: a client could
     // otherwise pin a worker for years (the value *is* the wait).
-    timeout_sec = clamp_client_wait(*parsed);
+    timeout_sec = clamp_client_wait(*parsed, hard_timeout_sec_);
   }
 
   // Age filter: only active when t > 0 (spec: "maximal TIMEOUT Sekunden alt").
@@ -265,8 +266,25 @@ ReadResult ReadHandler::handle(std::string_view query_string,
   }
 
   // ---- Poll loop — query delta, then wait on the shared condition variable ----
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
+  const auto start = std::chrono::steady_clock::now();
   bool written = !already_written.empty();
+
+  // Register this pending poll so a newer request of the same session can
+  // supersede it (R3).  RAII: always unregister on every exit path.
+  SharedGroupCache::ActivePollHandle poll_handle;
+  if (timeout_sec > 0 && !written) {
+    poll_handle = cache_.register_active_poll(*session);
+  }
+  struct PollGuard {
+    SharedGroupCache& cache;
+    SharedGroupCache::ActivePollHandle handle;
+    ~PollGuard() { cache.unregister_active_poll(handle); }
+  } poll_guard{cache_, poll_handle};
+
+  const auto poll_deadline = start + std::chrono::seconds(timeout_sec);
+  const auto hard_deadline = start + std::chrono::seconds(hard_timeout_sec_);
+  const auto deadline = std::min(poll_deadline, hard_deadline);
+  const bool can_cancel = static_cast<bool>(is_client_gone) || poll_handle.valid();
 
   while (timeout_sec > 0) {
     // If the initial read already delivered data, skip the poll loop.
@@ -303,6 +321,13 @@ ReadResult ReadHandler::handle(std::string_view query_string,
     // The HTTP client may have aborted the long-poll. Return promptly so this
     // worker and its semaphore token are released instead of waiting for timeout.
     if (is_client_gone && is_client_gone()) {
+      result.cancelled = true;
+      break;
+    }
+
+    // A newer long-poll of the same session supersedes this one.
+    if (poll_handle.valid() && cache_.is_poll_cancelled(poll_handle)) {
+      result.cancelled = true;
       break;
     }
 
@@ -313,18 +338,19 @@ ReadResult ReadHandler::handle(std::string_view query_string,
       break;
     }
 
-    // Slice the wait when abort detection is available so a disconnect is
-    // noticed promptly. Waiting remains interruptible by new bus data.
-    const int wait_ms = is_client_gone ? std::min(remaining_ms, kAbortCheckSliceMs) : remaining_ms;
+    // Slice the wait when cancellation is possible so a disconnect or a
+    // superseding request is noticed promptly.  Waiting remains interruptible
+    // by new bus data (the condition variable broadcast).
+    const int wait_ms = can_cancel ? std::min(remaining_ms, kAbortCheckSliceMs) : remaining_ms;
 
     // Wait against the last reported position so data pushed between get_delta()
     // and this call wakes us immediately.
     const bool new_data = cache_.wait_for_new_data(lastpos, wait_ms);
     if (!new_data) {
-      if (!is_client_gone) {
+      if (!can_cancel) {
         break;
       }
-      continue;  // Slice elapsed — re-check the abort callback and deadline.
+      continue;  // Slice elapsed — re-check cancellation and the deadline.
     }
   }
 

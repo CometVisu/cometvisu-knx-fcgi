@@ -563,7 +563,8 @@ TEST(MainE2ETest, InvalidNumericSettingsFallBackToSafeValues) {
   ASSERT_TRUE(process.wait_for_output("All 20 workers started, supervising children..."))
       << process.output();
   const std::string out = process.output();
-  EXPECT_NE(out.find("LONGPOLL_TIMEOUT_SEC  300"), std::string::npos) << out;
+  EXPECT_NE(out.find("LONGPOLL_TIMEOUT_SEC  90"), std::string::npos) << out;
+  EXPECT_NE(out.find("LONGPOLL_HARD_TIMEOUT_SEC 120"), std::string::npos) << out;
   EXPECT_NE(out.find("FCGI_WORKERS          20"), std::string::npos) << out;
   EXPECT_NE(out.find("ADDRESS_PREFIX        KNX"), std::string::npos) << out;
   EXPECT_NE(out.find("BASE_URL              /proxy/visu"), std::string::npos) << out;
@@ -893,7 +894,7 @@ TEST(MainE2ETest, StartupInfoToleratesUnsetAndEmptyValues) {
   EXPECT_NE(out.find("ADDRESS_PREFIX        (not set)"), std::string::npos) << out;
   EXPECT_NE(out.find("DEBUG_BACKEND         1"), std::string::npos) << out;
   // "5x" is not a number: the documented default applies.
-  EXPECT_NE(out.find("LONGPOLL_TIMEOUT_SEC  300"), std::string::npos) << out;
+  EXPECT_NE(out.find("LONGPOLL_TIMEOUT_SEC  90"), std::string::npos) << out;
   EXPECT_EQ(process.terminate(), 0);
   ::unlink(path.c_str());
 }
@@ -931,7 +932,7 @@ TEST(MainE2ETest, NumericSettingsBelowTheMinimumUseTheDefault) {
   BackendProcess process({}, env);
   ASSERT_TRUE(process.wait_for_output("All 1 workers started, supervising children..."))
       << process.output();
-  EXPECT_NE(process.output().find("LONGPOLL_TIMEOUT_SEC  300"), std::string::npos)
+  EXPECT_NE(process.output().find("LONGPOLL_TIMEOUT_SEC  90"), std::string::npos)
       << process.output();
   EXPECT_EQ(process.terminate(), 0);
   ::unlink(path.c_str());

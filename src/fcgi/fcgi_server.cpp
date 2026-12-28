@@ -39,10 +39,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <thread>
 
+#include "../state/shared_group_cache.h"
 #include "../util/debug_log.h"
 #include "../util/query_string.h"
 #include "client_connection.h"
@@ -167,6 +170,10 @@ void FcgiServer::set_concurrency_semaphore(sem_t* sem) {
   concurrency_sem_ = sem;
 }
 
+void FcgiServer::set_shared_cache(SharedGroupCache* cache) {
+  shared_cache_ = cache;
+}
+
 FcgiResponse FcgiServer::invoke_handler(const FcgiRequest& request) {
   try {
     return handler_(request);
@@ -244,7 +251,7 @@ int FcgiServer::run() {
   // worker would swallow SIGTERM and never stop, and would even survive the
   // death of its supervisor (PR_SET_PDEATHSIG).  Keep the disposition the
   // caller (main.cpp / the tests) installed.
-  struct sigaction caller_sigterm{};  // SIG_DFL when retrieval fails
+  struct sigaction caller_sigterm {};  // SIG_DFL when retrieval fails
   (void)::sigaction(SIGTERM, nullptr, &caller_sigterm);
   // GCOV_EXCL_START - FCGX_Init() only fails on internal resource
   // exhaustion; repeated calls return 0 as well (verified), so no test can
@@ -291,7 +298,7 @@ int FcgiServer::accept_connection() {
     if (shutdown_requested_.load(std::memory_order_relaxed)) {
       return -1;
     }
-    struct pollfd pfd{};
+    struct pollfd pfd {};
     pfd.fd = listen_fd_;
     pfd.events = POLLIN;
     if (::poll(&pfd, 1, kAcceptPollSliceMs) > 0) {
@@ -363,30 +370,59 @@ void FcgiServer::handle_request() {
     SemToken concurrency_token;
     SemToken load_shed_token;
     if (IsLongPollRequest(req)) {
-      if (concurrency_sem_ != nullptr) {
-        if (::sem_trywait(concurrency_sem_) != 0) {
-          // All workers busy — return 503 immediately
-          FcgiResponse busy_resp;
-          busy_resp.status_code = 503;
-          busy_resp.body = R"({"error":"all workers busy"})";
-          write_response(busy_resp);
-          return;
+      // R3: a new long-poll of the same session supersedes the old one.
+      // Cancel it and wake its waiter before trying to get a slot, then allow
+      // a short grace period for that worker to release its token.  The grace
+      // period also covers the race where the old worker already finished
+      // (client disconnect) but its token has not been returned yet.
+      const QueryString params{req.query_string};
+      const auto session = params.get("s");
+      const bool may_retry = session.has_value();
+      if (session && shared_cache_ != nullptr) {
+        (void)shared_cache_->supersede_active_polls(*session);
+      }
+      const auto retry_deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+      int token_failure = 0;  // 0 = ok, 1 = concurrency, 2 = load shedding
+      for (;;) {
+        if (concurrency_sem_ != nullptr && ::sem_trywait(concurrency_sem_) != 0) {
+          if (!may_retry || std::chrono::steady_clock::now() >= retry_deadline) {
+            token_failure = 1;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          continue;
         }
         concurrency_token = SemToken(concurrency_sem_);
-      }
-      if (load_shed_sem_ != nullptr) {
-        // sem_trywait returns 0 on success, -1 with EAGAIN if exhausted
-        if (::sem_trywait(load_shed_sem_) != 0) {
-          // All workers busy with long-polls — return empty immediately.
-          // The client will retry, and this frees up the accept queue for
-          // write requests which complete quickly.
-          FcgiResponse empty_resp;
-          empty_resp.status_code = 503;
-          empty_resp.body = R"({"error":"too many long-poll requests"})";
-          write_response(empty_resp);
-          return;
+        if (load_shed_sem_ != nullptr && ::sem_trywait(load_shed_sem_) != 0) {
+          concurrency_token.release();
+          if (!may_retry || std::chrono::steady_clock::now() >= retry_deadline) {
+            token_failure = 2;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          continue;
         }
         load_shed_token = SemToken(load_shed_sem_);
+        break;
+      }
+      if (token_failure == 1) {
+        // All workers busy — return 503
+        FcgiResponse busy_resp;
+        busy_resp.status_code = 503;
+        busy_resp.body = R"({"error":"all workers busy"})";
+        write_response(busy_resp);
+        return;
+      }
+      if (token_failure == 2) {
+        // All workers busy with long-polls — return empty immediately.
+        // The client will retry, and this frees up the accept queue for
+        // write requests which complete quickly.
+        FcgiResponse empty_resp;
+        empty_resp.status_code = 503;
+        empty_resp.body = R"({"error":"too many long-poll requests"})";
+        write_response(empty_resp);
+        return;
       }
     }
 
@@ -401,7 +437,7 @@ void FcgiServer::handle_request() {
 }
 
 void FcgiServer::set_socket_timeout(int fd, int timeout_ms) {
-  struct timeval tv{};
+  struct timeval tv {};
   tv.tv_sec = timeout_ms / 1000;
   tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000) * 1000);
   // GCOV_EXCL_START - only fails on an invalid fd, which the caller owns
@@ -411,7 +447,7 @@ void FcgiServer::set_socket_timeout(int fd, int timeout_ms) {
 }
 
 bool FcgiServer::wait_for_request(int fd, int timeout_ms) {
-  struct pollfd pfd{};
+  struct pollfd pfd {};
   pfd.fd = fd;
   pfd.events = POLLIN;
   const int rc = ::poll(&pfd, 1, timeout_ms);
@@ -456,7 +492,7 @@ void FcgiServer::shutdown() {
     // GCOV_EXCL_START - on Linux getsockname() on a listening socket fails
     // with ENOTCONN once shutdown(SHUT_RDWR) ran, so the storm below never
     // executes here; it exists for platforms that keep the socket name.
-    struct sockaddr_un addr{};
+    struct sockaddr_un addr {};
     socklen_t addr_len = sizeof(addr);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     if (::getsockname(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), &addr_len) == 0) {

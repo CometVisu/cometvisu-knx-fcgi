@@ -27,6 +27,7 @@
 #include <cerrno>
 #include <cstring>
 #include <new>
+#include <string>
 
 namespace cvknx {
 namespace {
@@ -160,6 +161,23 @@ bool SharedGroupCache::create(std::size_t capacity) {
   }
   // GCOV_EXCL_STOP
   ::pthread_condattr_destroy(&cond_attr);
+
+  // Initialize the process-shared, robust mutex guarding the active-poll
+  // registry.
+  ::pthread_mutexattr_t poll_attr;
+  ::pthread_mutexattr_init(&poll_attr);
+  ::pthread_mutexattr_setpshared(&poll_attr, PTHREAD_PROCESS_SHARED);
+  ::pthread_mutexattr_setrobust(&poll_attr, PTHREAD_MUTEX_ROBUST);
+  // GCOV_EXCL_START - pthread_mutex_init() only fails on resource exhaustion
+  if (::pthread_mutex_init(&d->poll_mutex, &poll_attr) != 0) {
+    ::pthread_mutexattr_destroy(&poll_attr);
+    ::pthread_cond_destroy(&d->cond);
+    ::pthread_mutex_destroy(&d->mutex);
+    ::munmap(region, bytes);
+    return false;
+  }
+  // GCOV_EXCL_STOP
+  ::pthread_mutexattr_destroy(&poll_attr);
 
   // Bucket heads: -1 = empty chain.
   int32_t* buckets = bucket_array(d);
@@ -431,7 +449,7 @@ SharedGroupCache::Delta SharedGroupCache::get_delta(uint32_t since_pos,
   // Epoch detection: a client that is more than half the modulus behind comes
   // from a previous wrap-around epoch and gets a full refresh.
   // With M=100_000 this threshold is 50_000 entries (~17 min at 50 tps), far
-  // exceeding the 300-second long-poll timeout.
+  // exceeding the 90-second long-poll timeout.
   const bool epoch_mismatch = (since_pos != 0 && epoch_distance >= kPositionModulus / 2);
 
   const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
@@ -589,6 +607,152 @@ SharedGroupCache::BusStatus SharedGroupCache::bus_status() const {
   status.last_ok = data_->bus_last_ok.load();
   status.down_since = data_->bus_down_since.load();
   return status;
+}
+
+// ---- Active long-poll registry (issue #1594 / R3) ----
+
+SharedGroupCache::ActivePollHandle SharedGroupCache::register_active_poll(
+    std::string_view session) {
+  ActivePollHandle handle;
+  // The anonymous session "0" is shared by every anonymous client and is not
+  // a per-browser identity — tracking it would make two panels cancel each
+  // other.  Such clients rely on disconnect detection and the timeout only.
+  if (data_ == nullptr || session.empty() || session == "0") {
+    return handle;
+  }
+
+  {
+    CacheLock lock(data_->poll_mutex);
+    // GCOV_EXCL_START - see CacheLock: a hard lock error needs an invalid mutex
+    if (!lock.acquired()) {
+      return handle;
+    }
+    // GCOV_EXCL_STOP
+
+    // Supersede any older pending poll of this session first.  The cancelled
+    // entry stays in its slot until its owner unregisters it (or the slot is
+    // reused); marking state=2 keeps the handle's generation stable.
+    bool cancelled_any = false;
+    const std::string key{session.substr(0, kActivePollSessionMax - 1)};
+    for (auto& entry : data_->active_polls) {
+      if (entry.state == 1 && key == entry.session) {
+        entry.state = 2;
+        cancelled_any = true;
+      }
+    }
+
+    // Claim a free slot, falling back to reusing a cancelled (orphaned) one.
+    std::size_t chosen = kActivePollCapacity;
+    for (std::size_t i = 0; i < kActivePollCapacity; ++i) {
+      if (data_->active_polls[i].state == 0) {
+        chosen = i;
+        break;
+      }
+    }
+    if (chosen == kActivePollCapacity) {
+      for (std::size_t i = 0; i < kActivePollCapacity; ++i) {
+        if (data_->active_polls[i].state == 2) {
+          chosen = i;
+          break;
+        }
+      }
+    }
+    if (chosen < kActivePollCapacity) {
+      auto& entry = data_->active_polls[chosen];
+      entry.state = 1;
+      entry.generation++;
+      entry.owner_pid = static_cast<uint32_t>(::getpid());
+      std::memset(entry.session, 0, sizeof(entry.session));
+      std::memcpy(entry.session, key.data(), key.size());
+      handle.slot = static_cast<uint32_t>(chosen);
+      handle.generation = entry.generation;
+    }
+
+    if (cancelled_any) {
+      // Wake blocked waiters so a superseded long-poll releases its worker
+      // promptly instead of waiting for its current slice to expire.
+      ::pthread_cond_broadcast(&data_->cond);
+    }
+  }
+  return handle;
+}
+
+void SharedGroupCache::unregister_active_poll(ActivePollHandle handle) {
+  if (data_ == nullptr || !handle.valid()) {
+    return;
+  }
+  CacheLock lock(data_->poll_mutex);
+  // GCOV_EXCL_START - see CacheLock: a hard lock error needs an invalid mutex
+  if (!lock.acquired()) {
+    return;
+  }
+  // GCOV_EXCL_STOP
+  auto& entry = data_->active_polls[handle.slot];
+  // Only clear our own entry — a reused slot belongs to a newer poll and has
+  // a newer generation.  Both active (1) and cancelled (2) entries are ours.
+  if (entry.state != 0 && entry.generation == handle.generation) {
+    entry.state = 0;
+    std::memset(entry.session, 0, sizeof(entry.session));
+  }
+}
+
+bool SharedGroupCache::is_poll_cancelled(ActivePollHandle handle) const {
+  if (data_ == nullptr || !handle.valid()) {
+    return false;
+  }
+  CacheLock lock(data_->poll_mutex);
+  // GCOV_EXCL_START - see CacheLock: a hard lock error needs an invalid mutex
+  if (!lock.acquired()) {
+    return false;
+  }
+  // GCOV_EXCL_STOP
+  const auto& entry = data_->active_polls[handle.slot];
+  return entry.state != 1 || entry.generation != handle.generation;
+}
+
+int SharedGroupCache::supersede_active_polls(std::string_view session) {
+  if (data_ == nullptr || session.empty() || session == "0") {
+    return 0;
+  }
+  int cancelled = 0;
+  {
+    CacheLock lock(data_->poll_mutex);
+    // GCOV_EXCL_START - see CacheLock: a hard lock error needs an invalid mutex
+    if (!lock.acquired()) {
+      return 0;
+    }
+    // GCOV_EXCL_STOP
+    const std::string key{session.substr(0, kActivePollSessionMax - 1)};
+    for (auto& entry : data_->active_polls) {
+      if (entry.state == 1 && key == entry.session) {
+        entry.state = 2;
+        ++cancelled;
+      }
+    }
+    if (cancelled > 0) {
+      ::pthread_cond_broadcast(&data_->cond);
+    }
+  }
+  return cancelled;
+}
+
+std::size_t SharedGroupCache::active_poll_count() const {
+  if (data_ == nullptr) {
+    return 0;
+  }
+  CacheLock lock(data_->poll_mutex);
+  // GCOV_EXCL_START - see CacheLock: a hard lock error needs an invalid mutex
+  if (!lock.acquired()) {
+    return 0;
+  }
+  // GCOV_EXCL_STOP
+  std::size_t count = 0;
+  for (const auto& entry : data_->active_polls) {
+    if (entry.state == 1) {
+      ++count;
+    }
+  }
+  return count;
 }
 
 }  // namespace cvknx

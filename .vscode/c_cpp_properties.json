@@ -9,7 +9,7 @@
         "${workspaceFolder}/build/_deps/googletest-src/googlemock/include"
       ],
       "defines": [
-        "APP_VERSION=\"2.0.1-LocalTest\""
+        "APP_VERSION=\"2.0.2-LocalTest\""
       ],
       "cStandard": "c17",
       "cppStandard": "c++20",

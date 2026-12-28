@@ -81,9 +81,11 @@
 
 namespace {
 
-/// Maximum long-poll timeout in seconds (see kMaxClientWaitSec: no request may
-/// wait longer, whatever the environment says).
-inline constexpr int kMaxLongpollTimeoutSec = cvknx::kMaxClientWaitSec;
+/// Maximum configured long-poll / hard timeout in seconds.
+inline constexpr int kMaxLongpollTimeoutSec = cvknx::kMaxWaitTimeoutSec;
+
+/// Default lifetime of an idle/stalled FastCGI connection (seconds).
+inline constexpr int kDefaultConnectionTimeoutSec = 120;
 
 /// Maximum lifetime of an idle/stalled FastCGI connection.  Independent of the
 /// long-poll duration: it bounds a connection that makes no progress at all.
@@ -246,11 +248,15 @@ void print_help() {
                "                        Unix socket path)\n"
             << "  FCGI_WORKERS          Worker processes (default: 20, max: 256)\n"
             << "  LONGPOLL_TIMEOUT_SEC  Max seconds to wait in long-poll /r (default: "
-            << cvknx::kDefaultLongPollTimeoutSec << ", max: " << kMaxLongpollTimeoutSec << ")\n"
+            << cvknx::kDefaultLongPollTimeoutSec << ", min: " << cvknx::kMinLongPollTimeoutSec
+            << ", max: " << kMaxLongpollTimeoutSec << ")\n"
+            << "  LONGPOLL_HARD_TIMEOUT_SEC\n"
+               "                        Hard/stale worker release in seconds (default: "
+            << cvknx::kDefaultHardTimeoutSec << ", max: " << kMaxLongpollTimeoutSec << ")\n"
             << "  FCGI_CONNECTION_TIMEOUT_SEC\n"
                "                        Max seconds a connection may make no progress before\n"
                "                        it is dropped (default: "
-            << kMaxConnectionTimeoutSec << ", max: " << kMaxConnectionTimeoutSec << ")\n"
+            << kDefaultConnectionTimeoutSec << ", max: " << kMaxConnectionTimeoutSec << ")\n"
             << "  KNX_TX_MAX_PER_SEC    Max outgoing telegrams per second over ALL clients\n"
             << "                        (default: 10, max: 1000)\n"
             << "  SESSION_TTL_SEC       Lifetime of a session in seconds (default: 1800)\n"
@@ -319,6 +325,7 @@ void print_setting(std::string_view name, std::string_view value) {
 /// Everything the banner shows about the environment.
 struct StartupSettings {
   int longpoll_timeout_sec;
+  int hard_timeout_sec;
   int connection_timeout_sec;
   int num_workers;
   int max_tx_per_sec;
@@ -337,6 +344,7 @@ void print_startup_info(const cvknx::BusConfig& bus_config, const StartupSetting
   print_setting("FCGI_SOCKET", settings.fcgi_socket);
   print_setting("FCGI_WORKERS", std::to_string(settings.num_workers));
   print_setting("LONGPOLL_TIMEOUT_SEC", std::to_string(settings.longpoll_timeout_sec));
+  print_setting("LONGPOLL_HARD_TIMEOUT_SEC", std::to_string(settings.hard_timeout_sec));
   print_setting("FCGI_CONNECTION_TIMEOUT_SEC", std::to_string(settings.connection_timeout_sec));
   print_setting("KNX_TX_MAX_PER_SEC", std::to_string(settings.max_tx_per_sec));
   print_setting("ADDRESS_PREFIX",
@@ -756,14 +764,17 @@ int main(int argc, char* argv[]) {
   }
   const BusConfig bus_config = *bus_config_opt;
 
-  const int longpoll_timeout = parse_env_int(
-      "LONGPOLL_TIMEOUT_SEC", cvknx::kDefaultLongPollTimeoutSec, 1, kMaxLongpollTimeoutSec);
+  const int longpoll_timeout =
+      parse_env_int("LONGPOLL_TIMEOUT_SEC", cvknx::kDefaultLongPollTimeoutSec,
+                    cvknx::kMinLongPollTimeoutSec, kMaxLongpollTimeoutSec);
+  const int hard_timeout = parse_env_int("LONGPOLL_HARD_TIMEOUT_SEC", cvknx::kDefaultHardTimeoutSec,
+                                         1, kMaxLongpollTimeoutSec);
   // A FastCGI connection that makes no progress (a client that never finishes
   // its request, or an idle keep-alive connection) is dropped after this many
   // seconds: without it one client could park a worker forever, because the
   // FastCGI protocol has no keep-alive timeout of its own.
   const int connection_timeout_sec = parse_env_int(
-      "FCGI_CONNECTION_TIMEOUT_SEC", kMaxConnectionTimeoutSec, 1, kMaxConnectionTimeoutSec);
+      "FCGI_CONNECTION_TIMEOUT_SEC", kDefaultConnectionTimeoutSec, 1, kMaxConnectionTimeoutSec);
   const int num_workers = parse_env_int("FCGI_WORKERS", 20, 1, 256);
   // Parsed once and handed to the cache reader: the banner and the enforced
   // limit must never disagree.
@@ -799,10 +810,10 @@ int main(int argc, char* argv[]) {
   }
 
   KnxAddress::set_default_namespace(address_prefix);
-  print_startup_info(
-      bus_config,
-      StartupSettings{longpoll_timeout, connection_timeout_sec, num_workers, max_tx_per_sec,
-                      fcgi_socket, address_prefix, base_url != nullptr ? base_url : ""});
+  print_startup_info(bus_config,
+                     StartupSettings{longpoll_timeout, hard_timeout, connection_timeout_sec,
+                                     num_workers, max_tx_per_sec, fcgi_socket, address_prefix,
+                                     base_url != nullptr ? base_url : ""});
 
   // ---- Initialize FCGI server (before the bus) ----
   // Set up the FastCGI listen socket first so it's ready for connections before
@@ -910,8 +921,12 @@ int main(int argc, char* argv[]) {
   // KNX/IP tunnels.
   SharedTxBusLink worker_link(tx_queue, shared_cache);
   Router router(worker_link, shared_cache, sessions, longpoll_timeout,
-                base_url != nullptr ? base_url : "", std::string(bus_config.outage_key()));
+                base_url != nullptr ? base_url : "", std::string(bus_config.outage_key()),
+                hard_timeout);
 
+  // Let the accept loop supersede a pending long-poll of the same session
+  // before it waits for a long-poll token (issue #1594).
+  server.set_shared_cache(&shared_cache);
   server.set_handler(
       [&router](const FcgiRequest& req) -> FcgiResponse { return router.route(req); });
 
